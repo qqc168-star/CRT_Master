@@ -101,5 +101,68 @@ class ControlledPublicationTests(unittest.TestCase):
             self.assertEqual(self.run_gate(report=changed)["publication_state"], "REJECTED")
 
 
+
+class ControlledPublicationTransportIntegrationTests(unittest.TestCase):
+    """Original validator and on-disk transport are real; market/provider are synthetic."""
+    def test_original_transport_to_q0_and_refusal(self):
+        from unittest.mock import Mock
+        from crt_radar.gpt_transport_worker import deliver_event
+        from crt_radar.analysis_360_delivery import initialize_360_manifest
+        from tests import test_daily_capital_source as daily
+        from tests.test_capital_decision_closure import item, recommendation, full_provider_response
+        from test_analysis_coverage_gate import fixture
+
+        case = daily.DailyCapitalSourceTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        assets = ("MSTR", "ASST", "STRC", "SATA")
+        rec = recommendation(*(item("WAIT", asset=a, scope=a+"-addition",
+                  wait_kind="EVIDENCE_BLOCKED", blockers=["合成情境：正式估值未取得"])
+                  for a in assets))
+        case.inputs["task"]["scopes"] = [{"decision_scope": a+"-addition",
+                    "asset": a, "exposure": "PROPOSED_CHANGE"} for a in assets]
+        case.prepare()
+        bound = case.bind()
+        self.assertEqual(bound["state"], "SOURCE_BOUND", bound)
+        source = bound["source"]
+        event = case.handoff["event_id"]
+        transport = case.root / "transport"
+        provider = Mock(side_effect=lambda req: full_provider_response(rec, req))
+        delivery = deliver_event(case.root / "outbox" / (event+".json"), transport,
+                    transport=provider, now_ms=daily.NOW, capital_source=source,
+                    current_main_sha=daily.MAIN)
+        self.assertEqual(delivery["state"], "DELIVERED", delivery)
+        provider.assert_called_once()
+        receipt = gate._validated_receipt_from_transport(transport, event, capital=True)
+        report = initialize_360_manifest(case.pack, receipt)
+        # Copy the synthetic review descriptions; bind the one source path to
+        # the actual daily fixture pack, not the old example pack.
+        _, template = fixture()
+        report["organs"] = deepcopy(template["organs"])
+        report["organs"]["BTC"]["L1"]["evidence_paths"] = ["/layers"]
+        report["reasoning"] = template["reasoning"]
+        for asset in assets:
+            for key in ("reason", "invalidation", "next_trigger"):
+                report["actions"][asset][key] = template["actions"][asset][key]
+        args = dict(transport_dir=transport, event_id=event, event_pack=case.pack,
+                    report=report, current_pack=case.pack, current_source=source,
+                    current_main_sha=daily.MAIN, at_ms=daily.NOW)
+        positive = gate.review_publication(**args)
+        self.assertEqual(positive["publication_state"], "REVIEW_ONLY_Q5_PENDING", positive)
+        self.assertEqual(len(positive["review_rows"]), 4)
+        self.assertTrue(all(x["review_legs"] == [] for x in positive["review_rows"]))
+        self.assertTrue(all(x["validation_state"] == "VALIDATED_NON_TRADING_WAIT"
+                            for x in positive["review_rows"]))
+        # The exact same transport must refuse an incomplete Q0 report.
+        del report["organs"]["BTC"]["L1"]
+        negative = gate.review_publication(**args)
+        self.assertEqual(negative["publication_state"], "REJECTED", negative)
+        self.assertEqual(negative["review_rows"], [])
+        # Current-time expiry is tested through the original validator.
+        expired = gate.review_publication(**{**args, "at_ms": daily.NOW+400_000})
+        self.assertEqual(expired["publication_state"], "REJECTED")
+        self.assertEqual(expired["review_rows"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
