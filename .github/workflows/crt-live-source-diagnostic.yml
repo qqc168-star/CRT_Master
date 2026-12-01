@@ -81,6 +81,7 @@ jobs:
           mkdir -p diagnostic
           python scripts/weekly_btc_diagnostic.py > diagnostic/weekly-btc.json
           cat diagnostic/weekly-btc.json
+          python -c 'import json; print("CRT_PRE_PRICE_JSON="+json.dumps(json.load(open("diagnostic/weekly-btc.json")), separators=(",", ":")))'
         continue-on-error: true
       - name: Capture locked ETF flow source
         env:
