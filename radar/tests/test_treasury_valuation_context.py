@@ -149,6 +149,47 @@ class TreasuryValuationTests(unittest.TestCase):
         raw["settlement_time"] = NOW + 1
         self.assertEqual(result()["realized_accounting_state"], "BLOCKED")
 
+    def test_pure_preferred_round_competes_against_no_issuance(self):
+        # Historical SATS IPO term magnitudes, synthetic qualification/uses.
+        # Never assert that the entire real round actually bought BTC.
+        raw = settled_funding()
+        raw.update(verified_net_proceeds_usd=609e6, annual_preferred_distributions_usd=105e6,
+                   senior_claim_change_usd=700e6, annual_carry_change_usd=105e6)
+        raw["round_accounting"].update(gross_proceeds_usd=630e6, fees_usd=21e6,
+            new_claims_usd=700e6, extinguished_claims_usd=0, btc_purchase_usd=609e6,
+            other_asset_deployment_usd=0, old_claim_retirement_cash_usd=0, undeployed_cash_usd=0)
+        for field in ("senior_claim_change_usd", "annual_carry_change_usd"):
+            raw["input_evidence"][field]["value"] = raw[field]
+
+        def result(event):
+            return build_preferred_funding_attribution(events=[event], issuer_id=ISSUERS["MSTR"],
+                as_of_ms=NOW)["events"][0]
+        row = result(raw)
+        c = row["economic_competition"]
+        self.assertEqual(c["qualification"], "RESEARCH_ONLY")
+        self.assertEqual(c["action_output"], "NONE")
+        self.assertEqual(c["routes"]["ALL_BTC"]["immediate_flat_btc_residual_delta_usd"], -91e6)
+        self.assertEqual(c["routes"]["ALL_BTC"]["one_year_flat_btc_residual_delta_usd"], -196e6)
+        self.assertAlmostEqual(c["routes"]["ALL_BTC"]["one_year_btc_break_even_factor"], 805/609)
+        self.assertIsNone(c["routes"]["ALL_CASH"]["one_year_btc_break_even_factor"])
+        raw["round_accounting"].update(btc_purchase_usd=509e6, undeployed_cash_usd=100e6)
+        mixed = result(raw)["economic_competition"]["routes"]["REPORTED_CASH_BTC_MIX"]
+        self.assertAlmostEqual(mixed["one_year_btc_break_even_factor"], 705/509)
+        for case in ("unknown_net", "missing_carry_proof", "mixed_use", "share_change", "unsettled"):
+            x = deepcopy(raw)
+            if case == "unknown_net":
+                x["net_proceeds_verification_state"] = "BLOCKED"
+            elif case == "missing_carry_proof":
+                x["input_evidence"].pop("annual_carry_change_usd")
+            elif case == "mixed_use":
+                x["round_accounting"].update(btc_purchase_usd=508e6, other_asset_deployment_usd=1e6)
+            elif case == "share_change":
+                x["diluted_share_change"] = 1
+                x["input_evidence"]["diluted_share_change"]["value"] = 1
+            else:
+                x["funding_stage"] = "PRICED"
+            self.assertNotIn("economic_competition", result(x), case)
+
     def test_balanced_round_requires_verified_net_proceeds_basis(self):
         raw = settled_funding()
         for field, value in (("net_proceeds_verification_state", None),
