@@ -161,8 +161,12 @@ class TreasuryValuationTests(unittest.TestCase):
         for field in ("senior_claim_change_usd", "annual_carry_change_usd"):
             raw["input_evidence"][field]["value"] = raw[field]
 
+        raw["issuer_id"] = ISSUERS["ASST"]
+        for proof in raw["input_evidence"].values():
+            proof["issuer_id"] = ISSUERS["ASST"]
+
         def result(event):
-            return build_preferred_funding_attribution(events=[event], issuer_id=ISSUERS["MSTR"],
+            return build_preferred_funding_attribution(events=[event], issuer_id=ISSUERS["ASST"],
                 as_of_ms=NOW)["events"][0]
         row = result(raw)
         c = row["economic_competition"]
