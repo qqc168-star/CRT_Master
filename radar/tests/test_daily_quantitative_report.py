@@ -593,6 +593,13 @@ class EtfTradingSessionReportTests(unittest.TestCase):
         rejected, _ = build_same_event_report(p, receipt, registry,
             btc_etf_archive=changed, generated_at_ms=at)
         self.assertEqual(metric(rejected, "ETF calendar flows")["reason"], "TFTC_RAW_HASH_MISMATCH")
+        # Identical bytes retrieved after the market cutoff are not
+        # the original visible vintage, even if their SHA-256 matches.
+        future = {**env, "retrieved_at_ms": at + 1}
+        rejected, _ = build_same_event_report(p, receipt, registry,
+            btc_etf_archive=future, generated_at_ms=at + 1)
+        self.assertEqual(metric(rejected, "ETF calendar flows")["reason"],
+                         "TFTC_PROVENANCE_OR_VISIBILITY_INVALID")
         absent, _ = build_same_event_report(p, receipt, registry, generated_at_ms=at)
         self.assertEqual(metric(absent, "ETF 1D calendar flow")["reason"], "TFTC_ARCHIVE_NOT_SUPPLIED")
 
