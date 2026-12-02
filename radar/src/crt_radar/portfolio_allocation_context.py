@@ -452,7 +452,8 @@ def _health_row(pack: dict[str, Any], asset: str, residual_inputs: dict[str, Any
     }
 
 
-def build_common_equity_health(pack: dict[str, Any], residual_inputs: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_common_equity_health(pack: dict[str, Any], residual_inputs: dict[str, Any] | None = None,
+                               *, btc_relative_scenarios=None) -> dict[str, Any]:
     if not isinstance(pack, dict):
         raise ValueError("pack must be an object")
     rows = {asset: _health_row(pack, asset, residual_inputs) for asset in SUPPORTED_ASSETS}
@@ -466,7 +467,8 @@ def build_common_equity_health(pack: dict[str, Any], residual_inputs: dict[str, 
         "schema_version": HEALTH_SCHEMA_VERSION,
         "state": aggregate_state,
         "assets": rows,
-        "quantitative_inspection": build_quantitative_equity_inspection(pack, residual_inputs),
+        "quantitative_inspection": build_quantitative_equity_inspection(pack, residual_inputs,
+            btc_relative_scenarios=btc_relative_scenarios),
         "action_output": "NONE",
         "external_action_authority": "NONE",
         "capital_decision_authority": "USER_ONLY",
@@ -510,7 +512,42 @@ def residual_recovery_scenario(*, a_m, a_a, g_m, v_m, v_a, assumption_ref,
                             "NO_ZERO_CROSSING_OR_UNKNOWN_SENIOR_CLAIMS"], "action_output": "NONE"}
 
 
-def build_quantitative_equity_inspection(pack, residual_inputs=None) -> dict:
+def btc_relative_recovery_scenario(*, entry_mnav, exit_mnav, bps_growth_factor,
+                                   relative_cost_factor, assumption_ref, comparable_scope=False):
+    """V1.45 equal-capital price-only competition against direct BTC.
+
+    Cost factor is the stock route's net multiplicative retention divided by
+    the direct BTC route's retention; common costs cancel. No implied forecast.
+    Same gross diluted-share definition at entry and exit; residual is separate.
+    """
+    blocked = {"qualification": "BLOCKED", "relative_net_btc": None,
+               "required_exit_mnav": None, "action_output": "NONE"}
+    try:
+        m0, m1, g, phi = [_number(v) for v in (
+            entry_mnav, exit_mnav, bps_growth_factor, relative_cost_factor)]
+        if (comparable_scope is not True or not isinstance(assumption_ref, str)
+                or not assumption_ref.strip() or any(v is None for v in (m0, m1, g, phi))
+                or m0 <= 0 or m1 < 0 or g <= 0 or phi <= 0):
+            return {**blocked, "reason": "COMPARABLE_POSITIVE_MNAV_BPS_AND_EXPLICIT_COSTS_REQUIRED"}
+        q = _number(m1 / m0 * g * phi)
+        frontier = _number(m0 / (g * phi))
+        if q is None or frontier is None or frontier <= 0:
+            return {**blocked, "reason": "NONFINITE_SCENARIO"}
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return {**blocked, "reason": "NONFINITE_SCENARIO"}
+    return {"qualification": "RESEARCH_ONLY", "assumption_ref": assumption_ref,
+            "entry_mnav": m0, "exit_mnav": m1, "bps_growth_factor": g,
+            "relative_cost_factor": phi, "relative_net_btc": q,
+            "required_exit_mnav": frontier,
+            "relative_net_btc_return_pct": 100 * (q - 1),
+            "baseline": "EQUAL_INITIAL_CAPITAL_DIRECT_BTC",
+            "formula": "(exit_mnav/entry_mnav)*bps_growth_factor*relative_cost_factor",
+            "limitations": ["CONDITIONAL_NOT_FORECAST", "SAME_SHARE_BASIS_REQUIRED",
+                            "NO_DISTRIBUTIONS_OR_EXTERNAL_WITHDRAWALS", "NO_SOLVENCY_CLEARANCE"],
+            "action_output": "NONE"}
+
+
+def build_quantitative_equity_inspection(pack, residual_inputs=None, *, btc_relative_scenarios=None) -> dict:
     """Read-only numerical view of existing CT/valuation organs, no new model.
 
     CT levels are research facts, not valuation clearance. Recheck existing PIT
@@ -779,8 +816,28 @@ def build_quantitative_equity_inspection(pack, residual_inputs=None) -> dict:
                              "clocks": {k: lookup[d][k] for k in clocks}} for d in dates]
         chart.update(qualification="RESEARCH_ONLY", reason="OBSERVED_COMMON_DATES_BASE_100",
                      points=dates, metric="btc_per_diluted_share_index")
+    # Explicit scenario inputs only. Entry value comes from the existing
+    # recomputed valuation, never a caller-supplied copied mNAV.
+    competition = {}
+    if isinstance(btc_relative_scenarios, dict):
+        for asset in SUPPORTED_ASSETS:
+            scenario = btc_relative_scenarios.get(asset)
+            if not isinstance(scenario, dict):
+                continue
+            entry = mnav(asset, "diluted_mnav")
+            current = valuations[asset].get("current_observation")
+            same_scope = bool(current and scenario.get("exit_share_basis_ref")
+                              and scenario["exit_share_basis_ref"] == current["share_basis_ref"])
+            result = btc_relative_recovery_scenario(entry_mnav=entry["value"],
+                exit_mnav=scenario.get("exit_mnav"), bps_growth_factor=scenario.get("bps_growth_factor"),
+                relative_cost_factor=scenario.get("relative_cost_factor"),
+                assumption_ref=scenario.get("assumption_ref"), comparable_scope=same_scope)
+            competition[asset] = {**result, "entry_qualification": entry["qualification"],
+                                  "entry_source_ref": entry.get("source_ref"),
+                                  "entry_clocks": entry.get("clocks")}
     return {"schema_version": "CRT_QUANTITATIVE_EQUITY_INSPECTION_V0.1", "as_of_ms": as_of,
             "rows": rows, "chart_data": chart,
+            **({"btc_relative_competition": competition} if competition else {}),
             "inventory": {"ALREADY_AVAILABLE": ["CT", "SIX_HEALTH_DIMENSIONS", "FORMAL_MNAV", "RESIDUAL_SNAPSHOT"],
                           "NEEDS_COMPOSITION": ["NUMERICAL_COMPARISON_VIEW", "RESIDUAL_RECOVERY_SENSITIVITY"],
                           "MISSING_REQUIRED_EVIDENCE": [r["metric"] for r in rows if r["comparison_state"] != "COMPARABLE"]},
@@ -1513,7 +1570,8 @@ def build_portfolio_allocation_context(
     if not isinstance(pack, dict):
         raise ValueError("pack must be an object")
     cfg = inputs if isinstance(inputs, dict) else {}
-    health = build_common_equity_health(pack, cfg.get("residual_value_inputs"))
+    health = build_common_equity_health(pack, cfg.get("residual_value_inputs"),
+        btc_relative_scenarios=cfg.get("btc_relative_scenarios"))
     destination, blockers = _season_destination(pack, cfg.get("season_context"))
     side_job = _side_job(cfg.get("side_job_context"))
     current = _portfolio_state(private_context, cfg.get("market_prices"))
