@@ -662,6 +662,7 @@ def run_daily_evidence(
     btc_control_transfer_validation_evidence: dict[str, Any] | None = None,
     acceptance_wake_operational_percentile: float | None = None,
     liquidation_research_candidate: dict[str, Any] | None = None,
+    source_gate_capture: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if issuer_ct_archive is not None:
         if treasury_company_ct_inputs is not None:
@@ -677,6 +678,10 @@ def run_daily_evidence(
         now_ms=now_ms,
     )
     source_gate = apply_runtime_checks(source_gate, runtime_checks)
+    if source_gate_capture is not None:
+        if source_gate_capture:
+            raise ValueError("SOURCE_GATE_CAPTURE_MUST_BE_EMPTY")
+        source_gate_capture.update(deepcopy(source_gate))
     # One evaluation clock and one captured account snapshot serve the wake,
     # reconciliation, Evidence Pack and later capital-source binding.
     if generated_at_ms is None:
@@ -1065,6 +1070,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--liquidation-snapshot", type=Path, default=default_liquidation_snapshot_path())
     parser.add_argument("--observation-db", type=Path, default=default_observation_db_path())
     parser.add_argument("--output", type=Path, default=default_evidence_pack_path())
+    parser.add_argument("--source-gate-output", type=Path,
+                        help="LOCAL_ONLY same-event source receipt; no overwrite.")
+    parser.add_argument("--quantitative-report-output", type=Path,
+                        help="LOCAL_ONLY same-event quantitative JSON and Markdown; no overwrite.")
     parser.add_argument("--private-profile", type=Path, default=default_private_profile_path())
     capital_source = parser.add_mutually_exclusive_group()
     capital_source.add_argument("--broker-capital-observation", type=Path,
@@ -1317,8 +1326,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.issuer_announcement_wake is not None
         else None
     )
+    report_output = args.quantitative_report_output
+    new_outputs = ([args.source_gate_output] if args.source_gate_output is not None else [])
+    if report_output is not None:
+        if report_output.suffix.lower() != ".json":
+            raise ValueError("REPORT_JSON_OUTPUT_REQUIRED")
+        new_outputs.extend([report_output, report_output.with_suffix(".md")])
+    # Reject all known CLI path aliases (including inputs) before collection.
+    occupied = {v.resolve() for k, v in vars(args).items() if isinstance(v, Path)
+                and k not in {"source_gate_output", "quantitative_report_output"}}
+    resolved = [p.resolve() for p in new_outputs]
+    if (len(set(resolved)) != len(resolved) or any(p in occupied for p in resolved)
+            or any(p.exists() for p in new_outputs)):
+        raise ValueError("NEW_LOCAL_OUTPUT_EXISTS_OR_COLLIDES")
+    source_gate_capture = {} if new_outputs else None
     pack = run_daily_evidence(
         registry,
+        source_gate_capture=source_gate_capture,
         observation_db=args.observation_db,
         liquidation_aggregate_payload=liquidation_payload,
         probe_fetcher=probe_liquidation_stream,
@@ -1380,6 +1404,26 @@ def main(argv: list[str] | None = None) -> int:
             args.acceptance_wake_percentile
         ),
     )
+    if args.source_gate_output is not None:
+        args.source_gate_output.parent.mkdir(parents=True, exist_ok=True)
+        with args.source_gate_output.open("x", encoding="utf-8") as f:
+            json.dump(source_gate_capture, f, ensure_ascii=False, allow_nan=False)
+    if report_output is not None:
+        from .daily_quantitative_report import bind_report_context, build_report, render_markdown
+        from .btc_tactical_forecast import content_hash
+        context, binding = bind_report_context(pack, source_gate_capture, registry)
+        report = build_report(pack, context=context, generated_at_ms=int(time.time() * 1000))
+        # Reuse existing report schema and hash; binding evidence is in rows.
+        report_output.parent.mkdir(parents=True, exist_ok=True)
+        with report_output.open("x", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)
+        with report_output.with_suffix(".md").open("x", encoding="utf-8") as f:
+            f.write(render_markdown(report))
+        restored = json.loads(report_output.read_text(encoding="utf-8"))
+        digest = restored.pop("report_hash")
+        if digest != content_hash(restored) or digest != report["report_hash"]:
+            raise ValueError("SAME_EVENT_REPORT_READBACK_HASH_INVALID")
+        print("PRICE_STRUCTURE_REPORT_BINDING:", binding["state"], binding["reason"])
     write_json_atomic(args.output, pack)
     if args.wake_output is not None:
         write_json_atomic(args.wake_output, pack["reanalysis_wake"])
