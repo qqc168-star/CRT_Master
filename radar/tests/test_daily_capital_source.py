@@ -69,30 +69,8 @@ class DailyCapitalSourceTests(unittest.TestCase):
             self.assertEqual(self.pack["common_equity_health"]["assets"][asset]["company_health"]
                 ["dimensions"]["per_share_asset_engine"]["direction"], direction)
         self.inputs["posture_inputs"] = self.posture_inputs()
-        # Synthetic fixture only: report structural field paths, never contents,
-        # when a privacy check fails. Keep the production checker unchanged.
-        original_privacy = c._privacy
-        offending_paths = []
-        def inspect_paths(value, path=()):
-            if isinstance(value, dict):
-                for key, child in value.items():
-                    inspect_paths(child, path + (key,))
-            elif isinstance(value, list):
-                for i, child in enumerate(value):
-                    inspect_paths(child, path + (str(i),))
-            elif isinstance(value, str) and c.SENSITIVE.search(value):
-                offending_paths.append(".".join(path))
-        def traced_privacy(value):
-            try:
-                return original_privacy(value)
-            except ValueError:
-                inspect_paths(value)
-                raise
-        # Wrap only the outer call; recursive checks keep original semantics.
-        with patch.object(c, "_privacy", side_effect=traced_privacy):
-            result = self.bind()
-        self.assertEqual(result["state"], "SOURCE_BOUND",
-                         (result, sorted(set(offending_paths))))
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
         self.assertEqual(result["posture_binding"]["parent_evidence_pack_hash"], self.pack["evidence_pack_hash"])
         self.assertIsNotNone(result["source"]["posture"])
         self.assertEqual(result["source"]["evidence_lineage"], self.pack["evidence_pack_hash"])
