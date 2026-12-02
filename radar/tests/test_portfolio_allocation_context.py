@@ -1295,6 +1295,79 @@ class EconomicHealthCounterevidenceTests(unittest.TestCase):
         self.assertIsNone(econ["static_carry_months"])
 
 
+class CapitalSurvivalIntervalTests(unittest.TestCase):
+    def args(self):
+        return dict(asset="MSTR", peak_value_usd=10000, peak_btc_quantity=.1,
+            max_usd_drawdown=.4, max_btc_drawdown=.2, cash_cap_usd=3000,
+            policy_cap_usd=3000, issuer_cap_usd=3000, obligation_cap_usd=3000,
+            assumption_ref="T15-10-synthetic", scenarios=[dict(scenario_id="bear",
+                baseline_value_usd=7000, terminal_btc_price_usd=60000,
+                net_asset_value_factor=.378)])
+
+    def solve(self, **overrides):
+        from crt_radar.portfolio_allocation_context import capital_survival_interval
+        return capital_survival_interval(**{**self.args(), **overrides})
+
+    def test_t15_corrected_cap_and_cent_rounding(self):
+        r = self.solve()
+        self.assertEqual(r["state"], "FEASIBLE")
+        self.assertEqual(r["qualification"], "RESEARCH_ONLY")
+        self.assertEqual(r["minimum_usd"], 0)
+        self.assertEqual(r["maximum_usd"], 1607.71)
+        self.assertEqual(r["upper_binding"], ["bear"])
+        self.assertTrue(r["zero_deployment_feasible"])
+        self.assertGreaterEqual(7000 - 1607.71*.622, 6000)
+        self.assertLess(7000 - 1607.72*.622, 6000)
+        self.assertEqual(r["action_output"], "NONE")
+
+    def test_btc_floor_creates_lower_bound_in_rising_scenario(self):
+        rows = self.args()["scenarios"] + [dict(scenario_id="bull",
+            baseline_value_usd=7500, terminal_btc_price_usd=100000,
+            net_asset_value_factor=1.5)]
+        r = self.solve(scenarios=rows)
+        self.assertEqual(r["state"], "FEASIBLE")
+        self.assertEqual(r["minimum_usd"], 1000)
+        self.assertEqual(r["maximum_usd"], 1607.71)
+        self.assertFalse(r["zero_deployment_feasible"])
+        self.assertEqual(r["lower_binding"], ["bull"])
+        self.assertEqual(r["scenario_constraints"][1]["required_floor_usd"], 8000)
+        self.assertEqual(self.solve(scenarios=rows, obligation_cap_usd=999)["state"], "INFEASIBLE")
+
+    def test_existing_loss_and_flat_factor_are_not_safe_zero(self):
+        for factor in (.378, 1.):
+            r = self.solve(scenarios=[dict(scenario_id="already_below",
+                baseline_value_usd=5999, terminal_btc_price_usd=60000,
+                net_asset_value_factor=factor)])
+            self.assertEqual(r["state"], "INFEASIBLE")
+            self.assertIsNone(r["maximum_usd"])
+            self.assertFalse(r["zero_deployment_feasible"])
+        self.assertEqual(self.solve(cash_cap_usd=0)["maximum_usd"], 0)
+
+    def test_all_caps_intersect_and_no_inferred_limits(self):
+        for cap in ("cash_cap_usd", "policy_cap_usd", "issuer_cap_usd", "obligation_cap_usd"):
+            self.assertEqual(self.solve(**{cap: 875.129})["maximum_usd"], 875.12)
+            self.assertEqual(self.solve(**{cap: None})["state"], "BLOCKED")
+        for k, v in (("max_usd_drawdown", 40), ("max_btc_drawdown", True),
+                     ("peak_btc_quantity", 0), ("scenarios", []),
+                     ("cash_cap_usd", float("inf")), ("peak_value_usd", 10**1000)):
+            self.assertEqual(self.solve(**{k: v})["state"], "BLOCKED")
+
+    def test_composed_optional_scenario_reaches_existing_bridge(self):
+        p = pack_for()
+        out = build_portfolio_allocation_context(pack=p, private_context=None,
+            inputs={"capital_survival_scenario": self.args()})
+        context = out["portfolio_allocation_context"]
+        self.assertEqual(context["state"], "BLOCKED")  # missing season remains blocked
+        risk = context["capital_survival"]
+        self.assertEqual(risk["maximum_usd"], 1607.71)
+        compact = compact_portfolio_allocation_context_for_bridge(out)
+        self.assertEqual(compact["portfolio_allocation_context"]["capital_survival"]["maximum_usd"], 1607.71)
+        self.assertEqual(compact["portfolio_allocation_context"]["capital_survival"]["limits"],
+                         "UNAPPROVED_RESEARCH_ASSUMPTIONS_NOT_EXECUTION_CAP")
+        self.assertNotIn("capital_survival", build_portfolio_allocation_context(
+            pack=p, private_context=None, inputs={})["portfolio_allocation_context"])
+
+
 class QuantitativeEquityInspectionTests(unittest.TestCase):
     """Only the new composition/sensitivity boundary; reuse existing fixtures."""
 
