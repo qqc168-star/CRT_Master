@@ -398,7 +398,7 @@ class DailyQuantitativeReportTests(unittest.TestCase):
         p,ctx,_=self.coverage_fixture()
         r=build_report(p,context=ctx,generated_at_ms=NOW)
         text=render_markdown(r)
-        titles=("## 1. BTC 市場總覽","## 2. 1～3 週戰術","## 3. 鏈上、RSI", "## 4. ETF 5／20／60",
+        titles=("## 1. BTC 市場總覽","## 2. 1～3 週戰術","## 3. 鏈上、RSI", "## 4. ETF 1／7／30",
             "## 5. 槓桿、Funding","## 6. Strive 五項","## 7. N.S. 市場與公司聯合裁決",
             "## 8. PRE／POST 驗證","## 詳細量化證據稽核附表")
         positions=[text.index(t) for t in titles]
@@ -502,12 +502,41 @@ class EtfTradingSessionReportTests(unittest.TestCase):
         data,env,at=self.fixture()
         p=pack(at)
         r=build_report(p,context=dict(evidence_pack_hash=p["evidence_pack_hash"],btc_etf_archive=env),generated_at_ms=at)
-        self.assertEqual(metric(r,"ETF 5/20/60 sessions")["reason"],"ETF_ARCHIVE_NOT_BOUND_TO_PACK")
+        self.assertEqual(metric(r,"ETF calendar flows")["reason"],"ETF_ARCHIVE_NOT_BOUND_TO_PACK")
         etf.add_to_pack({"generated_at_ms":at,"asset_facts":{"items":[]},"blockers":{"items":[]}},env)
         p["asset_facts"]["items"]=[{"source_id":etf.SOURCE,"evidence_hash":env["evidence_hash"]}];seal(p)
         r=build_report(p,context=dict(evidence_pack_hash=p["evidence_pack_hash"],btc_etf_archive=env),generated_at_ms=at)
-        self.assertIsNotNone(metric(r,"ETF 5 completed sessions")["value"])
+        expected=etf.normalize(env,as_of_ms=at)["horizons"]
+        for label in ("1D","7D","30D"):
+            row=metric(r,f"ETF {label} calendar flow")
+            self.assertEqual(row["value"],expected[label]["value"])
+            self.assertEqual(row["inputs"]["session_dates"],expected[label]["session_dates"])
+            self.assertEqual(row["inputs"]["scope_ids"],expected[label]["scope_ids"])
+            self.assertEqual(row["qualification"],"RESEARCH_ONLY")
+        self.assertEqual(metric(r,"ETF 1D calendar flow")["inputs"]["latest_fund_usd"]["IBIT"],
+                         data["days"][-1]["perEtfUsd"]["IBIT"])
         self.assertIn("IBIT:",render_markdown(r))
+        self.assertNotIn("5／20／60",render_markdown(r))
+        self.assertFalse(any("completed sessions" in x["metric"] for x in r["rows"]))
+
+    def test_active_calendar_report_missing_and_partial_inputs(self):
+        data,env,at=self.fixture()
+        p=pack(at)
+        r=build_report(p,generated_at_ms=at)
+        for label in ("1D","7D","30D"):
+            self.assertEqual(metric(r,f"ETF {label} calendar flow")["reason"],"TFTC_ARCHIVE_NOT_SUPPLIED")
+        data["days"][-1]["perEtfUsd"]["IBIT"]=None
+        env=envelope(data);env["retrieved_at_ms"]=at
+        p["asset_facts"]["items"]=[{"source_id":etf.SOURCE,"evidence_hash":env["evidence_hash"]}]
+        seal(p)
+        r=build_report(p,context=dict(evidence_pack_hash=p["evidence_pack_hash"],btc_etf_archive=env),generated_at_ms=at)
+        row=metric(r,"ETF 1D calendar flow")
+        self.assertEqual(row["inputs"]["coverage_state"],"PARTIAL")
+        self.assertNotIn("IBIT",row["inputs"]["latest_fund_usd"])
+        self.assertIn("IBIT",row["inputs"]["missing_fund_ids"])
+        self.assertEqual(row["value"],etf.normalize(env,as_of_ms=at)["horizons"]["1D"]["value"])
+        self.assertFalse(any("completed sessions" in x["metric"] for x in r["rows"]))
+        self.assertEqual(r["action_output"],"NONE")
 
 
 if __name__=="__main__": unittest.main()
