@@ -1080,6 +1080,11 @@ def build_season_transition_warning_overlay(
         if scenario_id == "SCENARIO_3"
         else "WINTER -> SPRING CANDIDATE"
     )
+    scenario_label = SCENARIOS[scenario_id]
+    if not legacy_replay and gate_core_veto["selection_reason"] == "PRICE_AND_SPOT_DO_NOT_ESTABLISH_SPRING_CANDIDATE":
+        scenario_label = "情境 0｜價格與現貨未建立春季候選"
+        research_season = "SPRING_CANDIDATE_NOT_ESTABLISHED"
+        transition_warning["focus"] = "SPRING_CANDIDATE_NOT_ESTABLISHED"
     replay = _historical_replay(
         generated_at_ms=generated_at,
         scenario_id=scenario_id,
@@ -1102,7 +1107,7 @@ def build_season_transition_warning_overlay(
         "gate_core_veto": gate_core_veto,
         "scenario": {
             "id": scenario_id,
-            "label": SCENARIOS[scenario_id],
+            "label": scenario_label,
             "selection_reason": gate_core_veto["selection_reason"],
         },
         "historical_replay": replay,
@@ -1130,16 +1135,16 @@ def build_season_transition_warning_overlay(
         result["research_policy"] = ACTIVE_POLICY
         result["card"] = _render_card(
             research_season=research_season, transition_warning=transition_warning,
-            lights=lights, scenario_label=SCENARIOS[scenario_id], evidence_momentum=momentum
+            lights=lights, scenario_label=scenario_label, evidence_momentum=momentum
         ) + "\nETF／槓桿僅背景；春季強升級由分析者檢視，不以窗口機械確認。"
     else:
         result["card"] = _render_card(
-        research_season=research_season,
-        transition_warning=transition_warning,
-        lights=lights,
-        scenario_label=SCENARIOS[scenario_id],
-        evidence_momentum=momentum,
-    )
+            research_season=research_season,
+            transition_warning=transition_warning,
+            lights=lights,
+            scenario_label=scenario_label,
+            evidence_momentum=momentum,
+        )
     result["overlay_hash"] = canonical_hash(result)
     return result
 
@@ -1260,8 +1265,13 @@ def validate_season_transition_warning_overlay(
         scenario_id = scenario.get("id")
         if scenario_id not in SCENARIOS:
             errors.append("scenario id invalid")
-        elif scenario.get("label") != SCENARIOS[scenario_id]:
-            errors.append("scenario label changed")
+        else:
+            expected_label = SCENARIOS[scenario_id]
+            if (overlay.get("research_policy") == ACTIVE_POLICY and scenario_id == "SCENARIO_0"
+                    and scenario.get("selection_reason") == "PRICE_AND_SPOT_DO_NOT_ESTABLISH_SPRING_CANDIDATE"):
+                expected_label = "情境 0｜價格與現貨未建立春季候選"
+            if scenario.get("label") != expected_label:
+                errors.append("scenario label changed")
 
     replay = overlay.get("historical_replay")
     if not isinstance(replay, dict) or replay.get("objective") != "DETECTION_LATENCY_X_FALSE_POSITIVE":
