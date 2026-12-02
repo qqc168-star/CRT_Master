@@ -384,6 +384,28 @@ def _health_row(pack: dict[str, Any], asset: str, residual_inputs: dict[str, Any
         health_direction = "BLOCKED"
         health_reasons.append("ECONOMIC_BURDEN_COUNTEREVIDENCE_REQUIRES_ANALYST")
 
+    # Existing CT dated payment coverage is independent of the residual/price
+    # scenario. A proven cash-only gap is a counterexample to a positive
+    # health tilt, not a prediction of insolvency or an automatic exit.
+    payment_windows = closure["dimensions"]["liquidity_buffer"].get("fixed_obligation_windows")
+    if isinstance(payment_windows, dict) and payment_windows.get("liquidity_complete") is True:
+        due = payment_windows.get("first_proven_shortfall_date_ms")
+        as_of = pack.get("generated_at_ms")
+        cash = _number(payment_windows.get("qualified_usable_liquidity_usd"))
+        confirmed = payment_windows.get("confirmed", [])
+        if (type(due) is int and type(as_of) is int and as_of < due <= as_of + 180*86_400_000
+                and cash is not None and cash >= 0 and isinstance(confirmed, list)):
+            included = [r for r in confirmed if type(r.get("due_at_ms")) is int and r["due_at_ms"] <= due]
+            amounts = [_number(r.get("amount_usd")) for r in included]
+            if (included and all(v is not None and v >= 0 for v in amounts)
+                    and all(r.get("recognition") == "CONFIRMED" for r in included)
+                    and (not any(r.get("obligation_kind") == "DEBT_PRINCIPAL" for r in included)
+                         or payment_windows.get("principal_liquidity_qualified") is True)
+                    and math.fsum(amounts) > cash):
+                if health_direction in {"IMPROVING", "STABLE"}:
+                    health_direction = "BLOCKED"
+                health_reasons.append("CONFIRMED_PAYMENT_CASH_SHORTFALL_REQUIRES_ANALYST")
+
     events = []
     if isinstance(conversion, dict) and isinstance(conversion.get("events"), list):
         events = deepcopy(conversion["events"])
