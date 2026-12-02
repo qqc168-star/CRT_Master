@@ -14,6 +14,8 @@ from .candidate_engine import (
 
 SCHEMA_VERSION = "CRT_SEASON_TRANSITION_WARNING_OVERLAY_V0.1"
 OVERLAY_ID = "SEASON_TRANSITION_WARNING_OVERLAY"
+ACTIVE_POLICY = "S07C_CONTEXT_ONLY_ANALYST_REVIEW"
+LEGACY_POLICY = "LEGACY_5_20_60_EXPLICIT_REPLAY"
 
 PRICE_FEATURES = (
     (
@@ -770,6 +772,47 @@ def _gate_core_veto(
     )
 
 
+def _active_gate_core_veto(lights: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], str]:
+    """S07-C: retire mechanical strong-upgrade, retain actual counterevidence.
+
+    Reuse existing price/CVD light semantics only. No replacement ETF or
+    funding threshold and no new automatic season or capital rule.
+    """
+    price = lights["price_structure"]
+    gate_state = "BLOCKED" if price.get("score") is None else "OPEN" if _bucket_supportive(price) else "CLOSED"
+    veto_state = lights["conflict_veto"]["threshold_bucket"]
+    gate = {"decision_method": "GATE_PLUS_CORE_PLUS_VETO", "vote_counting_used": False,
+        "gate": {"state": gate_state, "reason": {
+            "BLOCKED": "PRICE_STRUCTURE_SCORE_UNAVAILABLE", "OPEN": "PRICE_STRUCTURE_C3_OR_C4",
+            "CLOSED": "PRICE_STRUCTURE_BELOW_C3"}[gate_state]},
+        "veto": {"state": veto_state, "upgrade_blocked": veto_state == "DECISIVE_VETO",
+                 "insurance_fuse_not_fifth_vote": True}}
+    spot = lights["spot_demand"]
+    veto = lights["conflict_veto"]["threshold_bucket"]
+    if spot.get("score") is None:
+        core, reason = "BLOCKED", "SPOT_DEMAND_EVIDENCE_UNAVAILABLE"
+    elif _bucket_supportive(spot):
+        core, reason = "DEVELOPING", "SPOT_SUPPORTIVE_ANALYST_REVIEW_REQUIRED"
+    else:
+        core, reason = "NOT_ESTABLISHED", "SPOT_SUPPORT_NOT_ESTABLISHED"
+    gate["core"] = {"state": core, "reason": reason,
+                    "spot_supportive": _bucket_supportive(spot),
+                    "institutional_flow_role": "CONTEXT_ONLY",
+                    "leverage_role": "CONTEXT_ONLY"}
+    if veto == "DECISIVE_VETO":
+        scenario, selection = "SCENARIO_3", "DECISIVE_VETO_STOPS_UPGRADE"
+    elif price.get("score") is None or spot.get("score") is None:
+        scenario, selection = "SCENARIO_0", "INSUFFICIENT_QUALIFIED_PRICE_OR_SPOT_EVIDENCE"
+    elif veto == "CONFLICT_PRESENT" and gate["gate"]["state"] != "OPEN":
+        scenario, selection = "SCENARIO_3", "CONFLICT_WITH_PRICE_GATE_NOT_OPEN"
+    elif _bucket_supportive(price) or _bucket_supportive(spot):
+        scenario, selection = "SCENARIO_2", "RESEARCH_CANDIDATE_ANALYST_REVIEW_NO_MECHANICAL_UPGRADE"
+    else:
+        scenario, selection = "SCENARIO_0", "PRICE_AND_SPOT_DO_NOT_ESTABLISH_SPRING_CANDIDATE"
+    gate["selection_reason"] = selection
+    return gate, scenario
+
+
 def _evidence_momentum(lights: dict[str, dict[str, Any]]) -> str:
     veto_direction = lights["conflict_veto"]["direction"]
     if veto_direction == "WORSENING":
@@ -927,8 +970,9 @@ def build_season_transition_warning_overlay(
     previous_overlay: dict[str, Any] | None = None,
     historical_replay_context: dict[str, Any] | None = None,
     btc_control_transfer_validation: dict[str, Any] | None = None,
+    legacy_replay: bool = False,
 ) -> dict[str, Any]:
-    """Build a research warning overlay without routing Formal Season or actions."""
+    """Current research warning; legacy multi-window policy is explicit replay only."""
 
     candidate = formal_candidate if isinstance(formal_candidate, dict) else {}
     layer_data = layers if isinstance(layers, dict) else {}
@@ -943,6 +987,10 @@ def build_season_transition_warning_overlay(
     )
     generated_at = int(generated_at_ms)
     previous = _valid_previous(previous_overlay, generated_at)
+    policy = LEGACY_POLICY if legacy_replay else ACTIVE_POLICY
+    if previous and previous.get("research_policy", LEGACY_POLICY) != policy:
+        # Never calculate score deltas or detection latency across policy versions.
+        previous = None
     previous_lights = previous.get("lights", {}) if previous else {}
 
     lights: dict[str, dict[str, Any]] = {}
@@ -951,18 +999,30 @@ def build_season_transition_warning_overlay(
         layer_data,
         previous_lights.get("price_structure"),
     )
+    if not legacy_replay:
+        lights["price_structure"]["raw_metrics"].pop("event_research_coordinates", None)
     lights["spot_demand"] = _spot_light(
         candidate,
         layer_data,
         diagnostic,
         previous_lights.get("spot_demand"),
     )
-    institution, flow_pattern = _institutional_light(
-        candidate,
-        layer_data,
-        institutional_flow_context,
-        previous_lights.get("institutional_flow"),
-    )
+    if legacy_replay:
+        institution, flow_pattern = _institutional_light(
+            candidate, layer_data, institutional_flow_context, previous_lights.get("institutional_flow"))
+    else:
+        # Preserve the existing formal L3 feature verbatim as context, not a
+        # second source or a necessary condition for a research transition.
+        score = _feature_score(candidate, "L3", "L3_SPOT_BTC_ETP_FLOW_20D_PCT_AUM")
+        institution = _score_light(score=score,
+            previous_light=previous_lights.get("institutional_flow"),
+            evidence_status="AVAILABLE" if score is not None else "FORMAL_L3_CONTEXT_UNAVAILABLE",
+            scoring_method="FORMAL_L3_DISPLAY_ONLY",
+            raw_metrics={"role": "CONTEXT_ONLY",
+                "formal_l3_value_pct_aum": _metric(layer_data, "L3", "spot_btc_etp_flow_20d_pct_aum"),
+                "calendar_flow_location": "BTC_ETF_FLOW_USD_IN_EVIDENCE_PACK",
+                "used_in_research_upgrade": False})
+        flow_pattern = "RETIRED_FROM_ACTIVE_RESEARCH"
     lights["institutional_flow"] = institution
     lights["leverage_quality"] = _leverage_light(
         candidate,
@@ -979,8 +1039,16 @@ def build_season_transition_warning_overlay(
         previous_light=previous_lights.get("conflict_veto"),
     )
 
-    gate_core_veto, scenario_id = _gate_core_veto(lights, flow_pattern)
-    momentum = _evidence_momentum(lights)
+    if legacy_replay:
+        gate_core_veto, scenario_id = _gate_core_veto(lights, flow_pattern)
+        momentum = _evidence_momentum(lights)
+    else:
+        gate_core_veto, scenario_id = _active_gate_core_veto(lights)
+        # Context-only scores cannot independently create research momentum.
+        core_lights = {**lights,
+            "institutional_flow": {**institution, "delta_score": None},
+            "leverage_quality": {**lights["leverage_quality"], "delta_score": None}}
+        momentum = _evidence_momentum(core_lights)
     veto_direction = lights["conflict_veto"]["direction"]
     conflict_direction = {
         "WORSENING": "RISING",
@@ -1058,7 +1126,14 @@ def build_season_transition_warning_overlay(
             "external_action_performed": False,
         },
     }
-    result["card"] = _render_card(
+    if not legacy_replay:
+        result["research_policy"] = ACTIVE_POLICY
+        result["card"] = _render_card(
+            research_season=research_season, transition_warning=transition_warning,
+            lights=lights, scenario_label=SCENARIOS[scenario_id], evidence_momentum=momentum
+        ) + "\nETF／槓桿僅背景；春季強升級由分析者檢視，不以窗口機械確認。"
+    else:
+        result["card"] = _render_card(
         research_season=research_season,
         transition_warning=transition_warning,
         lights=lights,
@@ -1140,6 +1215,13 @@ def validate_season_transition_warning_overlay(
         if light.get("light") != LIGHT_PRESENTATION[expected_bucket][0]:
             errors.append(f"{key} light presentation mismatch")
 
+    if overlay.get("research_policy") == ACTIVE_POLICY:
+        if lights.get("institutional_flow", {}).get("raw_metrics", {}).get("used_in_research_upgrade") is not False:
+            errors.append("active ETF context must not upgrade research season")
+        if overlay.get("scenario", {}).get("id") == "SCENARIO_1":
+            errors.append("active policy cannot mechanically confirm strong upgrade")
+    elif "research_policy" in overlay:
+        errors.append("unknown research policy")
     veto = lights.get("conflict_veto")
     if not isinstance(veto, dict) or not REQUIRED_LIGHT_FIELDS <= set(veto):
         errors.append("conflict veto light contract incomplete")
