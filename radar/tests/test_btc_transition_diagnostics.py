@@ -169,7 +169,9 @@ class BtcTransitionDiagnosticsTests(unittest.TestCase):
         self.assertEqual(m["short_squeeze"], "INCONCLUSIVE")
         self.assertEqual(m["spot_demand_absorption"], "INCONCLUSIVE")
         self.assertNotEqual(m["leverage_quality"], "CONSTRUCTIVE")
-        self.assertFalse(result["machine_may_confirm_bull_transition"])
+        self.assertFalse(m["machine_may_confirm_bull_transition"])
+        self.assertFalse(result["gpt_handoff"]["machine_may_confirm_bull_transition"])
+        self.assertEqual(result["action_output"], "NONE")
 
     def test_closed_grid_missing_duplicate_stale_or_invalid_spot_blocked(self):
         cutoff, rows = self._spot_fixture()
