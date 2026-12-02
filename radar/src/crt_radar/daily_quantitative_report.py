@@ -239,6 +239,16 @@ def bind_report_context(pack, gate, registry, context=None):
     return bound, {k: deepcopy(v) for k, v in binding.items() if k != "context"}
 
 
+def build_same_event_report(pack, gate, registry, *, btc_etf_archive=None, generated_at_ms):
+    """Use the existing same-event source binding and the original ETF archive.
+    build_report independently checks the archive hash against the sealed pack.
+    """
+    context, binding = bind_report_context(pack, gate, registry)
+    if btc_etf_archive is not None:
+        context["btc_etf_archive"] = deepcopy(btc_etf_archive)
+    return build_report(pack, context=context, generated_at_ms=generated_at_ms), binding
+
+
 def build_report(pack, *, context=None, forecast=None, original_pre=None, generated_at_ms):
     """Project a sealed pack plus explicitly hash-linked local research inputs.
 

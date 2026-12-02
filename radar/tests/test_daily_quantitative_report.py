@@ -566,6 +566,43 @@ class EtfTradingSessionReportTests(unittest.TestCase):
         self.assertNotIn("5／20／60",render_markdown(r))
         self.assertFalse(any("completed sessions" in x["metric"] for x in r["rows"]))
 
+    def test_same_event_projection_reuses_original_etf_archive_and_keeps_missing_spot_scoped(self):
+        from crt_radar.daily_quantitative_report import build_same_event_report
+        from crt_radar.source_registry import SourceRegistry
+        from crt_radar.source_gate_runner import default_registry_path
+        _, env, at = self.fixture()
+        receipt = gate(0)
+        registry = SourceRegistry.load(default_registry_path())
+        with tempfile.TemporaryDirectory() as d:
+            p = build_evidence_pack(receipt, observation_db=Path(d)/"obs.db",
+                generated_at_ms=at, btc_etf_archive=env)
+        original = deepcopy(p)
+        report, binding = build_same_event_report(p, receipt, registry,
+            btc_etf_archive=env, generated_at_ms=at)
+        self.assertEqual(p, original)
+        expected = etf.normalize(env, as_of_ms=at)["horizons"]
+        for label in ("1D", "7D", "30D"):
+            row = metric(report, f"ETF {label} calendar flow")
+            self.assertEqual(row["value"], expected[label]["value"])
+            self.assertEqual(row["qualification"], "RESEARCH_ONLY")
+            self.assertEqual(row["inputs"]["scope_ids"], expected[label]["scope_ids"])
+        self.assertEqual(binding["state"], "BLOCKED")
+        self.assertEqual(report["action_output"], "NONE")
+        changed = deepcopy(env)
+        changed["raw_json"] += " "
+        rejected, _ = build_same_event_report(p, receipt, registry,
+            btc_etf_archive=changed, generated_at_ms=at)
+        self.assertEqual(metric(rejected, "ETF calendar flows")["reason"], "TFTC_RAW_HASH_MISMATCH")
+        # Identical bytes retrieved after the market cutoff are not
+        # the original visible vintage, even if their SHA-256 matches.
+        future = {**env, "retrieved_at_ms": at + 1}
+        rejected, _ = build_same_event_report(p, receipt, registry,
+            btc_etf_archive=future, generated_at_ms=at + 1)
+        self.assertEqual(metric(rejected, "ETF calendar flows")["reason"],
+                         "TFTC_PROVENANCE_OR_VISIBILITY_INVALID")
+        absent, _ = build_same_event_report(p, receipt, registry, generated_at_ms=at)
+        self.assertEqual(metric(absent, "ETF 1D calendar flow")["reason"], "TFTC_ARCHIVE_NOT_SUPPLIED")
+
     def test_active_calendar_report_missing_and_partial_inputs(self):
         data,env,at=self.fixture()
         p=pack(at)

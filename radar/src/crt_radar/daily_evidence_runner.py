@@ -1340,6 +1340,10 @@ def main(argv: list[str] | None = None) -> int:
             or any(p.exists() for p in new_outputs)):
         raise ValueError("NEW_LOCAL_OUTPUT_EXISTS_OR_COLLIDES")
     source_gate_capture = {} if new_outputs else None
+    # One retained ETF receipt for both the pack and the report. Do not
+    # reread a mutable file or fetch a second vintage between the two.
+    etf_archive = (_load_json_object(args.btc_etf_archive, label="BTC ETF archive")
+                   if args.btc_etf_archive is not None else None)
     pack = run_daily_evidence(
         registry,
         source_gate_capture=source_gate_capture,
@@ -1363,8 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
             _load_json_object(args.treasury_company_ct_inputs, label="Treasury Company CT inputs")
             if args.treasury_company_ct_inputs is not None else None
         ),
-        btc_etf_archive=(_load_json_object(args.btc_etf_archive, label="BTC ETF archive")
-            if args.btc_etf_archive is not None else None),
+        btc_etf_archive=etf_archive,
         fixed_income_inputs=(
             _load_json_object(args.fixed_income_inputs, label="Fixed income inputs")
             if args.fixed_income_inputs is not None else None
@@ -1409,10 +1412,10 @@ def main(argv: list[str] | None = None) -> int:
         with args.source_gate_output.open("x", encoding="utf-8") as f:
             json.dump(source_gate_capture, f, ensure_ascii=False, allow_nan=False)
     if report_output is not None:
-        from .daily_quantitative_report import bind_report_context, build_report, render_markdown
+        from .daily_quantitative_report import build_same_event_report, render_markdown
         from .btc_tactical_forecast import content_hash
-        context, binding = bind_report_context(pack, source_gate_capture, registry)
-        report = build_report(pack, context=context, generated_at_ms=int(time.time() * 1000))
+        report, binding = build_same_event_report(pack, source_gate_capture, registry,
+            btc_etf_archive=etf_archive, generated_at_ms=int(time.time() * 1000))
         # Reuse existing report schema and hash; binding evidence is in rows.
         report_output.parent.mkdir(parents=True, exist_ok=True)
         with report_output.open("x", encoding="utf-8") as f:
