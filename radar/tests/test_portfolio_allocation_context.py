@@ -242,6 +242,21 @@ def inputs(**changes):
 
 
 class PortfolioAllocationAcceptanceTests(unittest.TestCase):
+    def test_sats_is_in_denominator_but_never_given_invented_target(self):
+        from crt_radar.portfolio_allocation_context import _portfolio_state
+        private = private_context()
+        base = _portfolio_state(private, inputs()["market_prices"])
+        private["profile"]["holdings"].append({"asset": "SATS", "quantity": 20})
+        prices = {**inputs()["market_prices"], "SATS": 90}
+        result = _portfolio_state(private, prices)
+        self.assertEqual(result["state"], "AVAILABLE")
+        self.assertEqual(result["total_portfolio_usd"], base["total_portfolio_usd"]+1800)
+        self.assertEqual(result["fixed_income_usd"], base["fixed_income_usd"]+1800)
+        self.assertEqual(result["sats_target_authority"], "NOT_APPROVED")
+        self.assertAlmostEqual(result["sats_fixed_income_exposure_pct"], 1800/result["fixed_income_usd"]*100)
+        self.assertEqual(_portfolio_state(private, inputs()["market_prices"])["state"], "BLOCKED")
+
+
     def test_mnav_formula_metadata_reaches_allocation_without_legacy_requalification(self):
         p = pack_for()
         rows = _valuation_evidence(p)
