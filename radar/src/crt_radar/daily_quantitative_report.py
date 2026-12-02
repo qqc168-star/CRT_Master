@@ -312,7 +312,7 @@ def build_report(pack, *, context=None, forecast=None, original_pre=None, genera
             if not any(f.get("source_id") == btc_etf_intake.SOURCE and f.get("evidence_hash") == etf.get("evidence_hash")
                     for f in pack.get("asset_facts",{}).get("items",[])):
                 raise ValueError("ETF_ARCHIVE_NOT_BOUND_TO_PACK")
-            normalized = btc_etf_intake.normalize(etf, as_of_ms=cutoff)
+            normalized = btc_etf_intake.normalize(etf, as_of_ms=cutoff, include_comparison=True)
             ref = normalized["metadata"]
             daily = next(r["perEtfUsd"] or {} for r in json.loads(etf["raw_json"])["days"]
                          if r["date"] == ref["source_as_of_date"])
@@ -574,7 +574,10 @@ def render_markdown(report):
                 if "previous_value" in w:
                     notes.append(f"{row['metric']} 前期：{w.get('previous_value')} USD；變化：{w.get('change_usd')} USD；同範圍基金：{cell(w.get('scope_ids'))}。")
                 else:
-                    notes.append(f"{row['metric']} 交易日：{cell(w.get('session_dates'))}；覆蓋：{cell(w.get('coverage_state'))}；同範圍基金：{cell(w.get('scope_ids'))}。")
+                    notes.append(f"{row['metric']} 交易日：{cell(w.get('session_dates'))}；覆蓋：{cell(w.get('coverage_state'))}；基金：{cell(w.get('scope_ids'))}。")
+                    c = w.get("comparison")
+                    if c:
+                        notes.append(f"{row['metric']} 同範圍比較（{c['coverage_state']}）：本期 {c['current_value']}／前期 {c['previous_value']}／變化 {c['change_usd']} USD；前期交易日 {cell(c['previous_session_dates'])}；比較基金 {cell(c['scope_ids'])}；限制 {cell(c['reason'])}。")
         lines.append("")
         lines.extend(note+"\n" for note in notes)
     def selected(*sections):
