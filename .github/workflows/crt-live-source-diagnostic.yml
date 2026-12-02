@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/crt-live-source-diagnostic.yml'
+      - 'radar/src/crt_radar/source_gate_runner.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,23 +32,32 @@ jobs:
           from crt_radar.source_registry import SourceRegistry
           from crt_radar.source_gate_runner import default_registry_path
           from crt_radar.daily_evidence_runner import run_daily_evidence
-          from crt_radar.daily_quantitative_report import bind_report_context, build_report, render_markdown
+          from crt_radar.daily_quantitative_report import build_same_event_report, render_markdown
+          from crt_radar import btc_etf_intake
           from crt_radar.btc_tactical_forecast import content_hash
 
           root = Path("diagnostic")
           registry = SourceRegistry.load(default_registry_path())
           receipt = {}
+          etf_archive = None
+          etf_capture = {"state": "BLOCKED"}
+          try:
+              etf_archive = btc_etf_intake.capture(root/"etf-original.json")
+              etf_capture = {"state": "CAPTURED", "evidence_hash": etf_archive["evidence_hash"],
+                             "retrieved_at_ms": etf_archive["retrieved_at_ms"]}
+          except (OSError, ValueError, TypeError, KeyError, StopIteration) as exc:
+              etf_capture["reason"] = type(exc).__name__ + ":" + str(exc)[:180]
           # Public only. No broker/profile, private holdings, notification,
           # trade, alternate endpoint or second source collection.
           pack = run_daily_evidence(registry, observation_db=root/"isolated.db",
-                                    source_gate_capture=receipt)
+                                    source_gate_capture=receipt, btc_etf_archive=etf_archive)
           def save(name, value):
               with (root/name).open("x", encoding="utf-8") as f:
                   json.dump(value, f, ensure_ascii=False, allow_nan=False)
           save("source-gate.json", receipt)
           save("evidence-pack.json", pack)
-          context, binding = bind_report_context(pack, receipt, registry)
-          report = build_report(pack, context=context, generated_at_ms=int(time.time()*1000))
+          report, binding = build_same_event_report(pack, receipt, registry,
+                  btc_etf_archive=etf_archive, generated_at_ms=int(time.time()*1000))
           save("report.json", report)
           (root/"report.md").write_text(render_markdown(report), encoding="utf-8")
           restored = json.loads((root/"report.json").read_text(encoding="utf-8"))
@@ -66,6 +76,9 @@ jobs:
                     "source_blockers":receipt.get("blocked_reasons"), "binding":binding, "metrics":metrics,
                     "forecast_state":report["forecast"]["state"], "Q5":"NOT_RUN", "Q7":"NOT_RUN",
                     "formal_authority":"NONE", "capital_authority":"USER_ONLY"}
+          result["etf_capture"] = etf_capture
+          result["etf_rows"] = [{k:r.get(k) for k in ("metric","value","qualification","reason","inputs")}
+                                 for r in report["rows"] if r["metric"].startswith("ETF ")]
           save("observation-index.json", result)
           print(json.dumps(result, ensure_ascii=False))
           # Integrity is separate from data availability. No PASS for a
@@ -90,5 +103,6 @@ jobs:
             radar/diagnostic/report.md
             radar/diagnostic/observation-index.json
             radar/diagnostic/kraken/*.json
+            radar/diagnostic/etf-original.json
           if-no-files-found: error
           retention-days: 3
