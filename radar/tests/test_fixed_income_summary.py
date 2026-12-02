@@ -98,6 +98,66 @@ class FixedIncomeTests(unittest.TestCase):
     def build(self, at=NOW):
         return build_fixed_income_summary(private_context=self.private, inputs=self.inputs, at_ms=at)
 
+    def test_same_capital_income_competition_protects_withdrawal_and_counts_costs_once(self):
+        from crt_radar.asset_strategy_delta import income_capital_competition
+        scenario = dict(initial_usd=10000, initial_btc_price_usd=60000,
+            terminal_btc_price_usd=72000, withdrawal_usd=500,
+            assumption_ref="C11-conditional-example", routes=[
+                dict(route_id="cash", terminal_principal_usd=0, gross_distributions_usd=0,
+                    withholding_fraction=0, total_route_fees_usd=0, terminal_free_cash_usd=10000),
+                dict(route_id="preferred", terminal_principal_usd=9000, gross_distributions_usd=1300,
+                    withholding_fraction=0, total_route_fees_usd=40, terminal_free_cash_usd=0),
+                dict(route_id="rotation", terminal_principal_usd=8900, gross_distributions_usd=1400,
+                    withholding_fraction=0, total_route_fees_usd=120, terminal_free_cash_usd=0)])
+        r = income_capital_competition(**scenario)
+        self.assertEqual(r["qualification"], "RESEARCH_ONLY")
+        rows = r["routes"]
+        self.assertEqual(rows["preferred"]["terminal_net_value_before_withdrawal_usd"], 10260)
+        self.assertEqual(rows["preferred"]["terminal_cash_surplus_after_withdrawal_usd"], 760)
+        self.assertAlmostEqual(rows["preferred"]["terminal_net_btc_equivalent"], 9760/72000)
+        self.assertLess(rows["rotation"]["terminal_net_btc_equivalent"], rows["preferred"]["terminal_net_btc_equivalent"])
+        self.assertIsNone(rows["preferred"]["actual_spendable_cash_usd"])
+        self.assertEqual(r["action_output"], "NONE")
+        cut = deepcopy(scenario)
+        cut["routes"][1]["gross_distributions_usd"] = 0
+        self.assertEqual(income_capital_competition(**cut)["routes"]["preferred"]
+                         ["terminal_cash_shortfall_before_liquidation_usd"], 500)
+        invalid = deepcopy(scenario)
+        invalid["routes"][1]["withholding_fraction"] = None
+        self.assertEqual(income_capital_competition(**invalid)["qualification"], "BLOCKED")
+        self.inputs["income_capital_scenario"] = scenario
+        self.assertEqual(self.build()["income_capital_competition"], r)
+
+    def test_sats_holding_and_offering_terms_do_not_disappear_or_become_current_cash(self):
+        from test_strive_capital_fact_adapter import SATS_TERMS
+        broker = self.private["profile"]["capital_reconciliation"]["broker_observed"]
+        holdings = deepcopy(broker["holdings"]) + [dict(asset="SATS", quantity=20,
+            average_cost_usd=90, currency="USD", security_type="STK")]
+        observed = synthetic_observation(NOW, holdings=holdings)
+        self.private["profile"]["capital_reconciliation"]["broker_observed"] = observed
+        self.inputs["broker_statement"]["observation_hash"] = observed["observation_hash"]
+        seal(self.inputs["broker_statement"])
+        event = official_event("SATA", document="synthetic-sats-offer")
+        event["document_evidence_hash"] = sha256(SATS_TERMS.encode()).hexdigest()
+        event["normalized_facts"] = _normalized_official_facts(event, SATS_TERMS.encode(), observed_at_ms=NOW)
+        event["event_hash"] = _hash({k:v for k,v in event.items() if k != "event_hash"})
+        self.inputs["issuer_announcement_wake"] = wake(official_event("STRC"), official_event("SATA", rate=10), event)
+        out = self.build()
+        sats = out["assets"]["SATS"]
+        self.assertEqual(sats["shares"], 20)
+        self.assertEqual(sats["current_terms"]["state"], "BLOCKED")
+        self.assertEqual(sats["reported_offering_terms"]["annual_gross_per_share_usd"], 15)
+        self.assertEqual(sats["reported_offering_terms"]["qualification"], "RESEARCH_ONLY")
+        self.assertIsNone(sats["credited"]["net_usd"])
+        self.assertIsNone(sats["future_undeclared"]["gross_usd"])
+        self.assertIsNone(out["totals"]["future_undeclared"]["gross_usd"])
+        self.assertEqual(out["totals"]["future_undeclared"]["known_subtotal_gross_usd"], 700)
+        self.assertIn("SATS", out["totals"]["future_undeclared"]["missing_assets"])
+        result = build_asset_strategy_delta(btc_entry_gate=None, assumption_watch=None,
+            private_context=self.private, fixed_income_inputs=self.inputs, at_ms=NOW)
+        self.assertEqual(result["assets"]["SATS"]["role"], "INCOME_RESEARCH_CANDIDATE")
+        self.assertEqual(result["action_output"], "NONE")
+
     def test_dual_current_terms_and_estimates_do_not_qualify_self_signed_ledger(self):
         result = self.build()
         self.assertEqual(result["assets"]["STRC"]["shares"], 100)

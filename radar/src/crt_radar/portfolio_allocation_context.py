@@ -1278,14 +1278,14 @@ def _portfolio_state(private_context: Any, market_prices: Any) -> dict[str, Any]
         if qty is None or qty < 0:
             unknown.append(asset or "UNKNOWN")
             continue
-        if asset in {"STRC", "SATA", "MSTR", "ASST"}:
+        if asset in {"STRC", "SATA", "SATS", "MSTR", "ASST"}:
             px = _number(prices.get(asset))
             if px is None or px <= 0:
                 unknown.append(asset)
                 continue
             value = qty * px
             values[asset] = values.get(asset, 0.0) + value
-            if asset in {"STRC", "SATA"}:
+            if asset in {"STRC", "SATA", "SATS"}:
                 fixed += value
             else:
                 growth += value
@@ -1326,6 +1326,8 @@ def _portfolio_state(private_context: Any, market_prices: Any) -> dict[str, Any]
         "strategic_btc_quantity": strategic_btc_quantity,
         "strategic_btc_role": "STRATEGIC_CORE",
         "strategic_btc_excluded_from_policy_math": True,
+        **({"sats_fixed_income_exposure_pct": values["SATS"] / fixed * 100,
+            "sats_target_authority": "NOT_APPROVED"} if values.get("SATS", 0) > 0 else {}),
         "allocation_scope": "FIXED_GROWTH_CASH_POLICY_EXCLUDES_STRATEGIC_BTC_CORE",
     }
     return result
@@ -1847,6 +1849,9 @@ def build_allocation_review_table(pack, rail, review):
     if total is not None and total <= 0:
         total = None
     values = current.get("values_usd") or {}
+    sats_exposure = (_number(values.get("SATS")) or 0) > 0
+    if sats_exposure:
+        assets = (*assets[:-1], "SATS", assets[-1])
     targets, reasons = {}, []
     parent = pack["evidence_pack_hash"]
     if (not isinstance(review, dict) or review.get("state") == "BLOCKED"
@@ -1887,7 +1892,9 @@ def build_allocation_review_table(pack, rail, review):
             and income.get("as_of_ms") == pack["generated_at_ms"]
             and income.get("summary_hash") == _hash({k: v for k, v in income.items() if k != "summary_hash"}))
         income_split = review.get("strc_sata_within_fixed_pct")
-        if (income_valid and review.get("q4_source_hash") == _hash(q4)
+        # The approved two-carrier split cannot silently assign SATS a zero
+        # target when it already occupies the fixed-income bucket.
+        if (not sats_exposure and income_valid and review.get("q4_source_hash") == _hash(q4)
                 and _q4_split_has_economic_support(
                     q4, income, review, income_split, pack["generated_at_ms"])
                 and isinstance(income_split, list) and len(income_split) == 2
@@ -1908,6 +1915,8 @@ def build_allocation_review_table(pack, rail, review):
         row_reasons = list(reasons)
         if target is None:
             row_reasons.append("ASSET_ALLOCATION_BASIS_INCOMPLETE")
+            if sats_exposure and asset in ("STRC", "SATA", "SATS"):
+                row_reasons.append("THREE_CARRIER_TARGET_SPLIT_NOT_APPROVED")
         if current_pct is None:
             row_reasons.append("COMPLETE_CURRENT_PORTFOLIO_DENOMINATOR_REQUIRED")
         rows.append({"asset": asset, "current_usd": value, "current_pct": current_pct,
@@ -2000,6 +2009,7 @@ def compact_portfolio_allocation_context_for_bridge(pack: dict[str, Any]) -> dic
                     "strategic_btc_role",
                     "strategic_btc_excluded_from_policy_math",
                     "allocation_scope",
+                    "sats_fixed_income_exposure_pct", "sats_target_authority",
                 )
                 if key in current
             }
