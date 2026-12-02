@@ -158,6 +158,87 @@ def _frozen_forecast(record, original_pre, cutoff, generated):
         "original_pre": deepcopy(original_pre) if record["kind"] == POST else None}
 
 
+def bind_price_structure(pack, gate, registry):
+    """Registry is the existing SourceRegistry; no provider/threshold change."""
+    def blocked(reason):
+        return {'state':'BLOCKED','reason':reason,'context':None}
+    try:
+        if content_hash({k:v for k,v in pack.items() if k!='evidence_pack_hash'})!=pack['evidence_pack_hash']:
+            return blocked('PACK_HASH_INVALID')
+        if (pack['source_gate_run_id']!=gate['run_id'] or pack['source_gate_idempotency_key']!=gate['idempotency_key']
+            or pack['data_health']['source_registry_hash']!=registry.hash or gate['source_registry_hash']!=registry.hash):
+            return blocked('GATE_PACK_REGISTRY_MISMATCH')
+        if (gate['action_output']!='NONE' or gate['external_action_authority']!='NONE' or gate['external_action_performed'] is not False):
+            return blocked('AUTHORITY_MISMATCH')
+        expected_key=content_hash({'registry_hash':registry.hash,'evidence_hashes':sorted(r['evidence_hash'] for r in gate['evidence'])})
+        if expected_key!=gate['idempotency_key']:return blocked('SOURCE_GATE_IDEMPOTENCY_MISMATCH')
+        spec=registry.by_input_family('PRICE_STRUCTURE_CONTEXT')
+        rows=[r for r in gate['evidence'] if r['input_family']=='PRICE_STRUCTURE_CONTEXT']
+        if len(rows)!=1:return blocked('SOURCE_ENVELOPE_MISSING_OR_DUPLICATE')
+        row=rows[0]; parsed=gate['parsed']['PRICE_STRUCTURE_CONTEXT']
+        if content_hash({k:v for k,v in row.items() if k!='evidence_hash'})!=row['evidence_hash']:
+            return blocked('SOURCE_ENVELOPE_HASH_INVALID')
+        if (row['source_id']!=spec.source_id or row['registry_hash']!=registry.hash or row['quality_state']!='VALID_FRESH'
+            or row['transport_status']!='OK' or parsed['source_scope']!='BINANCE_BTCUSDT_DIRECTIONAL_PROXY' or parsed['formal_composite_authority']!='NONE'):
+            return blocked('SOURCE_QUALIFICATION_OR_SCOPE_MISMATCH')
+        if row.get('parsed_hash') != content_hash(parsed):
+            return blocked('PARSED_VALUE_HASH_MISMATCH')
+        payload_hash=row['payload_hash']
+        if not isinstance(payload_hash,str) or len(payload_hash)!=64 or not set(payload_hash)<=set('0123456789abcdef'):
+            return blocked('PAYLOAD_HASH_MISSING')
+        observed=row['as_of_ms']; capture=row.get('captured_at_ms'); validation=row.get('validated_at_ms'); cutoff=pack['generated_at_ms']
+        if not all(type(x) is int and x>0 for x in (observed,capture,validation,cutoff)):
+            return blocked('ORIGINAL_CLOCK_NOT_RETAINED')
+        if not observed<=capture<=validation<=cutoff or parsed['as_of_ms']!=observed:
+            return blocked('CLOCK_ORDER_INVALID')
+        expiry=observed+spec.max_age_seconds*1000
+        if cutoff>=expiry:return blocked('SOURCE_EXPIRED_AT_PACK_CUTOFF')
+        metrics=('cvd_20d_share','quote_volume_rvol20','taker_buy_quote_share_1d')
+        matched=[]
+        for metric in metrics:
+            found=[v for l in pack['layers'].values() for k,v in l.get('metrics',{}).items() if k==metric]
+            if len(found)>1:return blocked('PACK_METRIC_AMBIGUOUS:'+metric)
+            if not found:continue
+            v=found[0]
+            # An independently bound formal CVD may take precedence over the proxy.
+            # Do not replace it, and do not suppress an independent RVOL observation.
+            if v.get('source_id')!=row['source_id']:continue
+            val=parsed[metric]
+            if (type(val) not in (int,float) or not math.isfinite(val) or v['value']!=val or v['input_family']!='PRICE_STRUCTURE_CONTEXT'
+                or v['source_id']!=row['source_id'] or v['evidence_hash']!=row['evidence_hash'] or v['as_of_ms']!=observed or v['quality_state']!='VALID_FRESH'):
+                return blocked('PACK_METRIC_LINEAGE_MISMATCH:'+metric)
+            matched.append(metric)
+        if not matched:return blocked('NO_MATCHING_PROXY_METRIC')
+        # Availability is the first observed accessible copy, NOT exact release.
+        source={'source_id':row['source_id'],'source_ref':spec.endpoint+'#'+row['evidence_hash'],
+                'validation_ref':gate['run_id']+':'+row['evidence_hash'],'evidence_hash':row['evidence_hash'],
+                'observed_at_ms':observed,'available_at_ms':capture,'retrieved_at_ms':capture,'validated_at_ms':validation,
+                'valid_until_ms':expiry,'quality_state':'RESEARCH_ONLY','currency':'USDT',
+                'availability_semantics':'FIRST_OBSERVED_ACCESS_NOT_EXACT_PUBLICATION',
+                'source_evidence':{'payload_hash':payload_hash,'parsed_hash':row['parsed_hash'],'registry_hash':registry.hash,'source_scope':parsed['source_scope']}}
+        return {'state':'RESEARCH_ONLY','reason':None,'matched_metrics':matched,'context':{'evidence_pack_hash':pack['evidence_pack_hash'],'sources':[source]}}
+    except (KeyError,TypeError,ValueError,AttributeError,OverflowError):
+        return blocked('MALFORMED_INPUT')
+
+
+def bind_report_context(pack, gate, registry, context=None):
+    """Bind only the original proxy receipt, never caller-supplied proxy clocks."""
+    bound = deepcopy(context or {})
+    if bound and bound.get("evidence_pack_hash") != pack.get("evidence_pack_hash"):
+        raise ValueError("REPORT_CONTEXT_PACK_MISMATCH")
+    bound["evidence_pack_hash"] = pack.get("evidence_pack_hash")
+    registry = registry.with_l6_candidate_sources()
+    proxy_id = registry.by_input_family("PRICE_STRUCTURE_CONTEXT").source_id
+    refs = bound.get("sources", [])
+    if not isinstance(refs, list) or any(not isinstance(r, dict) for r in refs):
+        raise ValueError("REPORT_SOURCE_REFERENCES_INVALID")
+    bound["sources"] = [r for r in refs if r.get("source_id") != proxy_id]
+    binding = bind_price_structure(pack, gate, registry)
+    if binding["state"] == "RESEARCH_ONLY":
+        bound["sources"].extend(binding["context"]["sources"])
+    return bound, {k: deepcopy(v) for k, v in binding.items() if k != "context"}
+
+
 def build_report(pack, *, context=None, forecast=None, original_pre=None, generated_at_ms):
     """Project a sealed pack plus explicitly hash-linked local research inputs.
 
@@ -223,6 +304,7 @@ def build_report(pack, *, context=None, forecast=None, original_pre=None, genera
         ("宏觀", "broad_usd_index", "index", "Nominal Broad US Dollar Index proxy；不是DXY"),
         ("ETF／現貨", "cvd_20d_share", "ratio", "主動成交差占成交額；負值不證明被動承接不存在"),
         ("ETF／現貨", "quote_volume_rvol20", "ratio", "當日成交額／前20個完整日平均成交額"),
+        ("ETF／現貨", "taker_buy_quote_share_1d", "ratio", "同一現貨來源主動買入成交額比例；與CVD/RVOL不作獨立投票"),
         ("槓桿", "open_interest_notional_usd", "USD", "未平倉名目本金；不是新增現金流"),
         ("槓桿", "funding_rate", "rate/period", "每期多空支付率；不擅自年化"),
         ("槓桿", "liquidation_intensity_24h_pct", "%", "來源抽樣強平名目額／OI；非全市場完整成交"),
@@ -698,6 +780,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence-pack",required=True,type=Path)
     parser.add_argument("--context",type=Path)
+    parser.add_argument("--source-gate",type=Path,help="Same-event retained source gate receipt")
+    parser.add_argument("--registry",type=Path,help="Exact registry used by the source gate")
     parser.add_argument("--forecast-record",type=Path)
     parser.add_argument("--original-pre",type=Path)
     parser.add_argument("--output",required=True,type=Path)
@@ -706,7 +790,15 @@ def main():
     if args.output.suffix.lower()!=".json":
         raise ValueError("REPORT_JSON_OUTPUT_REQUIRED")
     load=lambda p: json.loads(p.read_text(encoding="utf-8")) if p else None
-    report=build_report(load(args.evidence_pack),context=load(args.context),forecast=load(args.forecast_record),
+    pack=load(args.evidence_pack)
+    context=load(args.context)
+    if args.source_gate is not None:
+        if args.registry is None:
+            raise ValueError("SAME_EVENT_REGISTRY_REQUIRED")
+        from .source_registry import SourceRegistry
+        context, binding = bind_report_context(pack, load(args.source_gate), SourceRegistry.load(args.registry), context)
+        print("PRICE_STRUCTURE_REPORT_BINDING:",binding["state"],binding["reason"])
+    report=build_report(pack,context=context,forecast=load(args.forecast_record),
         original_pre=load(args.original_pre),generated_at_ms=args.generated_at_ms or int(time.time()*1000))
     # Explicit new output only; never overwrite a frozen report or any input.
     if args.output.exists() or args.output.with_suffix(".md").exists():

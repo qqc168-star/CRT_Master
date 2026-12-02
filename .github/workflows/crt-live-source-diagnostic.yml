@@ -1,0 +1,90 @@
+name: CRT Live Source Gate Diagnostic
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/crt-live-source-diagnostic.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  same-event-public-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: radar
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --requirement requirements.txt
+      - name: Capture original public source gate once and project same-event report
+        env:
+          PYTHONPATH: src
+        run: |
+          mkdir -p diagnostic
+          python - <<'PY'
+          import json
+          import time
+          from pathlib import Path
+          from crt_radar.source_registry import SourceRegistry
+          from crt_radar.source_gate_runner import default_registry_path
+          from crt_radar.daily_evidence_runner import run_daily_evidence
+          from crt_radar.daily_quantitative_report import bind_report_context, build_report, render_markdown
+          from crt_radar.btc_tactical_forecast import content_hash
+
+          root = Path("diagnostic")
+          registry = SourceRegistry.load(default_registry_path())
+          receipt = {}
+          # Public only. No broker/profile, private holdings, notification,
+          # trade, alternate endpoint or second source collection.
+          pack = run_daily_evidence(registry, observation_db=root/"isolated.db",
+                                    source_gate_capture=receipt)
+          def save(name, value):
+              with (root/name).open("x", encoding="utf-8") as f:
+                  json.dump(value, f, ensure_ascii=False, allow_nan=False)
+          save("source-gate.json", receipt)
+          save("evidence-pack.json", pack)
+          context, binding = bind_report_context(pack, receipt, registry)
+          report = build_report(pack, context=context, generated_at_ms=int(time.time()*1000))
+          save("report.json", report)
+          (root/"report.md").write_text(render_markdown(report), encoding="utf-8")
+          restored = json.loads((root/"report.json").read_text(encoding="utf-8"))
+          digest = restored.pop("report_hash")
+          assert digest == content_hash(restored) == report["report_hash"]
+          assert report["evidence_pack_hash"] == pack["evidence_pack_hash"]
+          assert pack["source_gate_run_id"] == receipt["run_id"]
+          assert report["action_output"] == "NONE"
+          metrics = {r["metric"]: {"value":r["value"], "qualification":r["qualification"],
+                     "reason":r["reason"], "evidence":r["evidence"]}
+                     for r in report["rows"] if r["metric"] in
+                     ("cvd_20d_share","quote_volume_rvol20","taker_buy_quote_share_1d")}
+          result = {"state": "DIAGNOSTIC_INTEGRITY_ONLY", "source_gate_run_id":receipt["run_id"],
+                    "pack_hash":pack["evidence_pack_hash"], "report_hash":digest,
+                    "formal_source_gate":receipt["formal_state"], "pack_state":pack["pack_state"],
+                    "source_blockers":receipt.get("blocked_reasons"), "binding":binding, "metrics":metrics,
+                    "forecast_state":report["forecast"]["state"], "Q5":"NOT_RUN", "Q7":"NOT_RUN",
+                    "formal_authority":"NONE", "capital_authority":"USER_ONLY"}
+          save("observation-index.json", result)
+          print(json.dumps(result, ensure_ascii=False))
+          # Integrity is separate from data availability. No PASS for a
+          # missing metric; the retained index records BLOCKED as observed.
+          if binding["state"] == "RESEARCH_ONLY":
+              for metric in binding["matched_metrics"]:
+                  assert metrics[metric]["qualification"] == "RESEARCH_ONLY"
+                  assert metrics[metric]["value"] is not None
+          PY
+      - name: Upload public diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crt-live-source-gate
+          path: |
+            radar/diagnostic/source-gate.json
+            radar/diagnostic/evidence-pack.json
+            radar/diagnostic/report.json
+            radar/diagnostic/report.md
+            radar/diagnostic/observation-index.json
+          if-no-files-found: error
+          retention-days: 3

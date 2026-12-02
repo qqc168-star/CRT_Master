@@ -192,6 +192,62 @@ class DailyEvidenceRunnerTests(unittest.TestCase):
             self.assertEqual(pack["authority"]["external_action_authority"], "NONE")
             self.assertFalse(pack["authority"]["external_action_performed"])
 
+    def test_same_event_report_binds_existing_cached_fixture_through_parser(self):
+        # Real retained market bytes, simulated live acquisition clock and HTTP
+        # transport in an isolated regression. This is NOT today's live run.
+        from copy import deepcopy
+        from crt_radar.daily_quantitative_report import bind_report_context, build_report
+        from crt_radar.btc_tactical_forecast import content_hash
+        payload = json.loads((ROOT / "tests/fixtures/binance_btcusdt_20261022_capture.json")
+                             .read_text(encoding="utf-8"))
+        captured = 1792627360013
+        cutoff = captured + 2000
+        spec = self.registry.by_input_family("PRICE_STRUCTURE_CONTEXT")
+        fetched = FetchResult(spec.source_id, "OK", payload=payload, captured_at_ms=captured)
+        def transport(s):
+            return fetched if s.source_id == spec.source_id else FetchResult(s.source_id, "ERROR", error="synthetic unavailable")
+        receipt = {}
+        with tempfile.TemporaryDirectory() as td, \
+             patch("crt_radar.source_gate_runner._http_get", side_effect=transport), \
+             patch("crt_radar.source_gate_runner.time.time", return_value=cutoff/1000):
+            pack = run_daily_evidence(self.registry, observation_db=Path(td)/"obs.db",
+                    generated_at_ms=cutoff, source_gate_capture=receipt)
+            offline = {}
+            offline_pack = run_daily_evidence(self.registry, observation_db=Path(td)/"offline.db",
+                    fetch_overrides={spec.source_id:fetched}, now_ms=cutoff, generated_at_ms=cutoff,
+                    source_gate_capture=offline)
+        ref = next(x for x in receipt["evidence"] if x["source_id"] == spec.source_id)
+        self.assertEqual(ref["validated_at_ms"], cutoff)
+        self.assertEqual(ref["parsed_hash"], content_hash(receipt["parsed"]["PRICE_STRUCTURE_CONTEXT"]))
+        context, status = bind_report_context(pack, receipt, self.registry)
+        self.assertEqual(status["state"], "RESEARCH_ONLY", status)
+        expected = {"cvd_20d_share", "quote_volume_rvol20", "taker_buy_quote_share_1d"}
+        self.assertEqual(set(status["matched_metrics"]), expected)
+        report = build_report(pack, context=context, generated_at_ms=cutoff)
+        for metric in expected:
+            row = next(x for x in report["rows"] if x["metric"] == metric)
+            self.assertEqual(row["qualification"], "RESEARCH_ONLY")
+            self.assertEqual(row["value"], receipt["parsed"]["PRICE_STRUCTURE_CONTEXT"][metric])
+            self.assertEqual(row["evidence"][0]["retrieved_at_ms"], captured)
+            self.assertEqual(row["evidence"][0]["validated_at_ms"], cutoff)
+        self.assertEqual(pack["pack_state"], "BLOCKED")  # other sources remain unavailable
+        self.assertEqual(report["action_output"], "NONE")
+        self.assertEqual(report["forecast"]["state"], "NOT_RUN")
+        _, bad = bind_report_context(offline_pack, offline, self.registry)
+        self.assertEqual(bad["reason"], "ORIGINAL_CLOCK_NOT_RETAINED")
+        altered = deepcopy(receipt)
+        altered["parsed"]["PRICE_STRUCTURE_CONTEXT"]["cvd_20d_share"] = .5
+        ctx, bad = bind_report_context(pack, altered, self.registry, context)
+        self.assertEqual(bad["reason"], "PARSED_VALUE_HASH_MISMATCH")
+        self.assertEqual(ctx["sources"], [])
+        report = build_report(pack, context=ctx, generated_at_ms=cutoff)
+        for metric in expected:
+            self.assertIsNone(next(x for x in report["rows"] if x["metric"] == metric)["value"])
+        altered = deepcopy(receipt)
+        altered["run_id"] = "wrong-event"
+        _, bad = bind_report_context(pack, altered, self.registry)
+        self.assertEqual(bad["reason"], "GATE_PACK_REGISTRY_MISMATCH")
+
     def test_critical_source_failure_propagates_blocked(self):
         self.overrides[self.oi.source_id] = FetchResult(self.oi.source_id, "ERROR", error="timeout")
         with tempfile.TemporaryDirectory() as td:
