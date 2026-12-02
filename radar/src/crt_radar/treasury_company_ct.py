@@ -948,6 +948,7 @@ def build_preferred_funding_attribution(*, events: Any, issuer_id: str, as_of_ms
             comp = row["components"]
             if (row["realized_accounting_state"] == "AVAILABLE" and reconciled
                     and values["new_claims_usd"] > 0
+                    and 0 <= values["undeployed_cash_usd"] <= proceeds
                     and all(values[k] == 0 for k in ("extinguished_claims_usd",
                         "old_claim_retirement_cash_usd", "other_asset_deployment_usd"))
                     and comp["SHARE_DENOMINATOR"] == 0 and "SHARE_DENOMINATOR" in row["component_evidence"]
