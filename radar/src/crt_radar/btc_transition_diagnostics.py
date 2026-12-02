@@ -298,17 +298,22 @@ def evaluate_transition_mechanisms(
     short_usd = liq.get("short_liquidation_usd")
     long_usd = liq.get("long_liquidation_usd")
     liq_valid = liq.get("state") == "VALID"
+    impulse_return = impulse.get("price_change_pct")
     if (
         impulse_oi is not None
         and impulse_oi < 0
-        and liq_valid
+        and impulse_return is not None and impulse_return > 0
+        and liq_valid and liq.get("time_resolution") == "EVENT_WINDOW"
         and short_usd is not None
         and long_usd is not None
         and short_usd > long_usd
     ):
         squeeze = "SUPPORTED"
-    elif impulse_oi is not None and impulse_oi < 0:
+    elif impulse_oi is not None and impulse_oi < 0 and (impulse_return is None or impulse_return > 0):
+        # Rolling one-hour liquidations cannot identify the shorter impulse.
         squeeze = "PLAUSIBLE"
+    elif impulse_oi is None:
+        squeeze = "INCONCLUSIVE"
     else:
         squeeze = "NOT_SUPPORTED"
 
@@ -474,6 +479,8 @@ def build_transition_diagnostic_case(
             "limitations": [
                 "Single-venue directional evidence; not a total-market claim.",
                 "Rolling 1h liquidation context is coarser than exact event-window liquidation evidence.",
+                "A declining OI with a rising price and rolling liquidations is a squeeze hypothesis, not exact-event attribution.",
+                "Spot quote flow is denominated in USDT; the legacy USD proxy field is not a USD conversion.",
                 "Spot demand absorption describes an aggressive-buying combination; nonpositive CVD does not rule out passive absorption.",
                 "This diagnostic does not alter formal six-layer inputs or locked thresholds.",
             ],
