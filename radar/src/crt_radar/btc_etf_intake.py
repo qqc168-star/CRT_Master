@@ -56,7 +56,8 @@ def capture(path: Path):
     return envelope
 
 
-def normalize(envelope, *, as_of_ms):
+def normalize(envelope, *, as_of_ms, include_comparison=False):
+    """Canonical flow windows; optional comparisons are report-only research."""
     if not isinstance(envelope, dict):
         raise ValueError("TFTC_ARCHIVE_REQUIRED")
     retrieved = envelope.get("retrieved_at_ms")
@@ -136,6 +137,50 @@ def normalize(envelope, *, as_of_ms):
             "session_dates": [d.isoformat() for d in required],
             "window_semantics": "SUM_REPORTED_FLOWS_OVER_CALENDAR_DAY_WINDOW_CONSTANT_FUND_SCOPE",
             "reason": "STALE_SOURCE" if stale else "MISSING_COMPARABLE_FUND_HISTORY" if state != "COMPLETE" else None}
+    if include_comparison:
+        for label, window in horizons.items():
+            duration = HORIZONS_MS[label.lower()] // HORIZONS_MS["1d"]
+            current_start = latest-timedelta(days=duration-1)
+            current = [date.fromisoformat(d) for d in window["session_dates"]]
+            previous_end = current_start-timedelta(days=1)
+            previous = []
+            reason = window["reason"] if window["coverage_state"] == "BLOCKED" else None
+            if not reason:
+                try:
+                    if label == "1D":
+                        previous = sessions(max(date.fromisoformat(calendar["valid_from"]),
+                            latest-timedelta(days=10)), previous_end)[-1:]
+                    else:
+                        previous = sessions(previous_end-timedelta(days=duration-1), previous_end)
+                except ValueError:
+                    reason = "PREVIOUS_CALENDAR_OUT_OF_RANGE"
+            comparable = set(window["scope_ids"]) if not reason and previous else set()
+            for day in previous:
+                values = rows.get(day, {}).get("perEtfUsd") or {}
+                if set(values)-members.keys():
+                    reason = "PREVIOUS_WINDOW_UNIVERSE_CONFLICT"
+                    comparable.clear()
+                    break
+                comparable &= {t for t, d in members.items() if d <= day and _number(values.get(t))}
+            comparable = sorted(comparable)
+            expected_scope = {t for t, d in members.items() if d <= latest}
+            qualified = bool(comparable) and not reason
+            now = math.fsum(rows[d]["perEtfUsd"][t] for d in current for t in comparable) if qualified else None
+            prior = math.fsum(rows[d]["perEtfUsd"][t] for d in previous for t in comparable) if qualified else None
+            coverage = ("BLOCKED" if not qualified else "COMPLETE"
+                        if set(comparable) == expected_scope else "PARTIAL")
+            window["comparison"] = {
+                "current_value": now, "previous_value": prior,
+                "change_usd": now-prior if qualified else None,
+                "scope_ids": comparable, "missing_fund_ids": sorted(expected_scope-set(comparable)),
+                "current_session_dates": window["session_dates"],
+                "previous_session_dates": [d.isoformat() for d in previous],
+                "coverage_state": coverage,
+                "window_semantics": "PREVIOUS_COMPLETED_SESSION" if label == "1D"
+                    else "ADJACENT_NONOVERLAPPING_EQUAL_CALENDAR_WINDOWS",
+                "reason": reason or ("INSUFFICIENT_COMPARABLE_PREVIOUS_HISTORY" if not qualified
+                    else "MISSING_FUNDS_EXCLUDED_FROM_BOTH_PERIODS" if coverage == "PARTIAL" else None),
+            }
     scope = horizons["1D"]["scope_ids"]
     state = horizons["1D"]["coverage_state"]
     values = rows[latest]["perEtfUsd"] or {}
