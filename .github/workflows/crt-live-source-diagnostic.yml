@@ -121,7 +121,7 @@ jobs:
         run: |
           mkdir -p diagnostic/rates
           PYTHONPATH=src python - <<'PY'
-          import csv, hashlib, io, json, math, re, time
+          import csv, hashlib, io, json, math, re, time, xml.etree.ElementTree as ET
           from concurrent.futures import ThreadPoolExecutor
           from datetime import datetime, timezone
           from html.parser import HTMLParser
@@ -157,6 +157,30 @@ jobs:
                   try:return datetime.strptime(s,fmt).date().isoformat()
                   except ValueError:pass
               return None
+          def treasury_history(key, year, row):
+              # Treasury's official XML feed, documented at /treasury-daily-interest-rate-xml-feed.
+              curve, column={"DGS2":("daily_treasury_yield_curve","BC_2YEAR"),
+                  "DFII10":("daily_treasury_real_yield_curve","TC_10YEAR")}[key]
+              endpoint="https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data="+curve+"&field_tdr_date_value="+str(year)
+              with urlopen(Request(endpoint,headers={"User-Agent":"CRT-Research-Diagnostic/1.0","Accept":"application/xml"}),timeout=25) as response:
+                  raw=response.read(5_000_001);final_url=response.geturl()
+              if not raw or len(raw)>5_000_000 or urlsplit(final_url).hostname!="home.treasury.gov":raise ValueError("Treasury origin/size invalid")
+              (root/(key+"-treasury-"+str(year)+".xml")).write_bytes(raw)
+              row.setdefault("treasury_sources",[]).append({"url":endpoint,"final_url":final_url,"retrieved_at_ms":int(time.time()*1000),"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)})
+              xml=ET.fromstring(raw);values={}
+              for prop in xml.iter():
+                  if prop.tag.split("}")[-1]!="properties":continue
+                  fields={child.tag.split("}")[-1]:child.text for child in prop}
+                  if "NEW_DATE" not in fields or column not in fields:raise ValueError("Treasury row schema mismatch")
+                  day=datetime.fromisoformat(fields["NEW_DATE"]).date().isoformat()
+                  if day in values or not day.startswith(str(year)+"-"):raise ValueError("Treasury duplicate or out-of-year date")
+                  v=fields[column]
+                  if v is None or v.strip() in ("","ND","N/A"):values[day]=None;continue
+                  value=float(v)
+                  if not math.isfinite(value):raise ValueError("Treasury nonfinite value")
+                  values[day]=value
+              if not values:raise ValueError("Treasury empty observations")
+              return values
           def probe(item):
               key,(url,marker)=item
               row={"series":key,"url":url,"state":"BLOCKED"}
@@ -176,19 +200,39 @@ jobs:
                   for table in p.tables:
                       dates={}
                       for cells in table:
-                          if len(cells)!=2:continue
-                          day=parse_day(cells[0])
+                          if key=="DTWEXBGS":
+                              if len(cells)!=2:continue
+                              day=parse_day(cells[0]);val=cells[1]
+                          else:
+                              if len(cells)!=3 or cells[0]!="H15/H15/"+marker:continue
+                              day=parse_day(cells[1]);val=cells[2]
                           if day is None:continue
                           if day>today or day in dates:raise ValueError("future/duplicate observation")
-                          val=cells[1]
                           if val in ("ND","NA","N/A",".",""):dates[day]=None;continue
                           value=float(val)
                           if not math.isfinite(value) or (key=="DTWEXBGS" and value<=0):raise ValueError("invalid value")
                           dates[day]=value
                       valid=sorted((d,v) for d,v in dates.items() if v is not None)
-                      if len(valid)>=21:candidates.append(valid)
-                  if len(candidates)!=1:raise ValueError("unique 21-observation table not found")
-                  values=candidates[0][-21:]
+                      if valid:candidates.append(valid)
+                  if len(candidates)!=1:raise ValueError("unique observation table not found")
+                  values=candidates[0]
+                  if key!="DTWEXBGS" and len(values)<21:
+                      # Never treat an 18-observation preview as a 20-trading-day return.
+                      row["h15_preview_observations"]=len(values)
+                      if len(values)<10:raise ValueError("insufficient H15 overlap to validate upstream")
+                      cutoff=values[-1][0]
+                      year=int(cutoff[:4])
+                      history=treasury_history(key,year,row)
+                      if sum(v is not None and d<=cutoff for d,v in history.items())<21:
+                          history.update(treasury_history(key,year-1,row))
+                      mismatches=[d for d,v in values if history.get(d)!=v]
+                      row["overlap_mismatches"]=mismatches
+                      if mismatches:raise ValueError("Treasury/H15 overlapping values differ")
+                      row["verified_overlap_count"]=len(values)
+                      values=sorted((d,v) for d,v in history.items() if v is not None and d<=cutoff)
+                      if values[-1][0]!=cutoff:raise ValueError("cutoff mismatch")
+                  if len(values)<21:raise ValueError("21 observations not available")
+                  values=values[-21:]
                   last,first=values[-1],values[0]
                   if (datetime.now(timezone.utc).date()-datetime.fromisoformat(last[0]).date()).days>10:raise ValueError("observation age exceeds existing 10d limit")
                   f=io.StringIO();wr=csv.writer(f,lineterminator="\n");wr.writerow(["observation_date",key]);wr.writerows(values)
