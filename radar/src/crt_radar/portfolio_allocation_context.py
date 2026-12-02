@@ -157,6 +157,72 @@ def _residual_comparable(previous_asset, current_asset, previous_burden, current
             == current_input.get("capital_structure_scenario_ref"))
 
 
+def _economic_health_snapshot(residual, asset, burden, supplied, *, issuer, as_of):
+    """Reuse the source-bound coherent residual scenario, not reported balances.
+
+    Coverage is for the included liquid asset and nominal claim scope, not
+    full solvency. Shocks hold claims, annual carry and non-BTC assets fixed.
+    """
+    if residual["state"] != "AVAILABLE":
+        return {"state": "BLOCKED", "reason": residual["reason"]}
+    if (not burden.get("cash_usability_basis_ref")
+            or validate_pit_replay(supplied, issuer_id=issuer, replay_at=as_of,
+                                   mode="AUDIT_REPLAY")["state"] != "AVAILABLE"
+            or supplied.get("effective_time") != asset["effective_time"]
+            or supplied.get("basis_ref") != asset.get("basis_ref")):
+        return {"state": "BLOCKED", "reason": "SOURCE_BOUND_COHERENT_CAPITAL_STRUCTURE_REQUIRED"}
+    c = residual["components"]
+    non_btc = c["usable_liquidity_usd"] + c["verified_other_liquid_assets_usd"]
+    claims = c["senior_claims_usd"] + c["other_senior_claims_usd"]
+    carry = _number(burden.get("annual_carry_usd"))
+    debt = _number(burden.get("debt_principal_usd"))
+    if carry is not None and carry < 0:
+        carry = None
+    if debt is not None and not 0 <= debt <= c["senior_claims_usd"]:
+        debt = None
+
+    def at(shock):
+        value = _number(c["btc_holdings"] * c["btc_price_usd"] * (1 + shock) + non_btc)
+        if value is None:
+            return {"btc_shock_pct": 100 * shock, "core_assets_usd": None,
+                    "nominal_claim_coverage": None, "debt_principal_coverage": None,
+                    "annual_carry_pct_of_core_assets": None, "residual_usd_per_share": None}
+        return {"btc_shock_pct": 100 * shock, "core_assets_usd": value,
+                "nominal_claim_coverage": _number(value / claims) if claims > 0 else None,
+                "debt_principal_coverage": _number(value / debt) if debt and debt > 0 else None,
+                "annual_carry_pct_of_core_assets": _number(100 * (carry / value)) if carry is not None and value > 0 else None,
+                "residual_usd_per_share": _number((value - claims) / c["diluted_shares"])}
+
+    return {"state": "RESEARCH_ONLY", "basis": "COHERENT_RESIDUAL_SCENARIO_LIQUID_ASSETS_AND_INCLUDED_NOMINAL_CLAIMS",
+            "effective_time": asset["effective_time"],
+            "source_refs": [asset["source_ref"], burden["source_ref"], supplied["source_ref"]],
+            "capital_structure_scenario_ref": c["capital_structure_scenario_ref"],
+            "cash_coverage_basis": burden.get("coverage_basis"),
+            "cash_usability_basis_ref": burden["cash_usability_basis_ref"],
+            "nominal_claims_usd": _number(claims), "annual_carry_usd": carry,
+            "static_carry_months": _number(12 * (c["usable_liquidity_usd"] / carry)) if carry and carry > 0 else None,
+            "current": at(0), "stress": [at(s) for s in (-.1, -.2, -.3, -.5)],
+            "limitation": "NOT_SOLVENCY_OR_PRICE_FORECAST_NO_CAUSAL_ATTRIBUTION"}
+
+
+def _economic_health_comparison(previous, current, *, comparable):
+    if (not comparable or previous.get("state") != "RESEARCH_ONLY" or current.get("state") != "RESEARCH_ONLY"
+            or any(previous.get(k) != current.get(k) for k in
+                   ("basis", "cash_coverage_basis", "cash_usability_basis_ref", "capital_structure_scenario_ref"))):
+        return {"state": "BLOCKED", "reason": "COMPARABLE_SOURCE_BOUND_ECONOMIC_SNAPSHOTS_REQUIRED"}
+    changes = {}
+    adverse = []
+    for key, lower_is_better in (("nominal_claim_coverage", False), ("annual_carry_pct_of_core_assets", True)):
+        old, new = previous["current"].get(key), current["current"].get(key)
+        delta = _number(new - old) if old is not None and new is not None else None
+        changes[key] = delta
+        if delta is not None and not math.isclose(old, new, rel_tol=1e-12, abs_tol=1e-12):
+            if (delta > 0 if lower_is_better else delta < 0):
+                adverse.append(key)
+    return {"state": "RESEARCH_ONLY", "changes": changes, "adverse": adverse,
+            "limitation": "OBSERVED_RATIO_CHANGE_NOT_CAUSAL_OR_INDEPENDENT_VOTES"}
+
+
 def _health_row(pack: dict[str, Any], asset: str, residual_inputs: dict[str, Any] | None) -> dict[str, Any]:
     valuation_fact = _latest_fact(pack, asset=asset, fact_type="TREASURY_VALUATION_CONTEXT")
     per_share_fact = _latest_fact(pack, asset=asset, fact_type="TREASURY_COMPANY_CT", ct_section="per_share_asset_engine")
@@ -306,6 +372,18 @@ def _health_row(pack: dict[str, Any], asset: str, residual_inputs: dict[str, Any
     else:
         health_reasons.append("CRITICAL_HEALTH_COMPARISON_BLOCKED")
 
+    economic_current = _economic_health_snapshot(current_residual, current_asset, current_burden, current_input,
+        issuer=issuer, as_of=pack.get("generated_at_ms"))
+    economic_previous = _economic_health_snapshot(previous_residual, previous_asset, previous_burden, previous_input,
+        issuer=issuer, as_of=pack.get("generated_at_ms"))
+    economic_comparison = _economic_health_comparison(economic_previous, economic_current,
+        comparable=residual_comparable and current_input.get("source_semantic") == previous_input.get("source_semantic"))
+    # A source-bound adverse relative burden is counterevidence, not another
+    # independent vote. Never let a positive legacy direction alone tilt capital.
+    if health_direction == "IMPROVING" and economic_comparison.get("adverse"):
+        health_direction = "BLOCKED"
+        health_reasons.append("ECONOMIC_BURDEN_COUNTEREVIDENCE_REQUIRES_ANALYST")
+
     events = []
     if isinstance(conversion, dict) and isinstance(conversion.get("events"), list):
         events = deepcopy(conversion["events"])
@@ -335,6 +413,8 @@ def _health_row(pack: dict[str, Any], asset: str, residual_inputs: dict[str, Any
         "cash_coverage_context": cash_coverage_context,
         "capital_conversion_evidence": events,
         "company_health": closure,
+        "economic_health": {"current": economic_current, "previous": economic_previous,
+                            "comparison": economic_comparison},
         "health_direction": health_direction,
         "health_reasons": health_reasons,
         "blockers": sorted(set(blockers)),
@@ -1671,6 +1751,13 @@ def compact_portfolio_allocation_context_for_bridge(pack: dict[str, Any]) -> dic
             }
             if isinstance(row.get("company_health"), dict):
                 assets[asset]["company_health"] = compact_health_dimensions(row["company_health"])
+            economic = row.get("economic_health", {})
+            current = economic.get("current", {})
+            if current.get("state") == "RESEARCH_ONLY":
+                assets[asset]["economic_health"] = {"basis": current["basis"],
+                    "effective_time": current["effective_time"], "source_refs": current["source_refs"],
+                    "current": current["current"], "static_carry_months": current["static_carry_months"],
+                    "comparison": economic["comparison"], "qualification": "RESEARCH_ONLY"}
         result["common_equity_health"] = {
             "schema_version": health.get("schema_version"),
             "state": health.get("state"),
