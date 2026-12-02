@@ -56,7 +56,8 @@ def capture(path: Path):
     return envelope
 
 
-def normalize(envelope, *, as_of_ms):
+def normalize(envelope, *, as_of_ms, include_comparison=False):
+    """Canonical flow windows; optional comparisons are report-only research."""
     if not isinstance(envelope, dict):
         raise ValueError("TFTC_ARCHIVE_REQUIRED")
     retrieved = envelope.get("retrieved_at_ms")
@@ -136,6 +137,50 @@ def normalize(envelope, *, as_of_ms):
             "session_dates": [d.isoformat() for d in required],
             "window_semantics": "SUM_REPORTED_FLOWS_OVER_CALENDAR_DAY_WINDOW_CONSTANT_FUND_SCOPE",
             "reason": "STALE_SOURCE" if stale else "MISSING_COMPARABLE_FUND_HISTORY" if state != "COMPLETE" else None}
+    if include_comparison:
+        for label, window in horizons.items():
+            duration = HORIZONS_MS[label.lower()] // HORIZONS_MS["1d"]
+            current_start = latest-timedelta(days=duration-1)
+            current = [date.fromisoformat(d) for d in window["session_dates"]]
+            previous_end = current_start-timedelta(days=1)
+            previous = []
+            reason = window["reason"] if window["coverage_state"] == "BLOCKED" else None
+            if not reason:
+                try:
+                    if label == "1D":
+                        previous = sessions(max(date.fromisoformat(calendar["valid_from"]),
+                            latest-timedelta(days=10)), previous_end)[-1:]
+                    else:
+                        previous = sessions(previous_end-timedelta(days=duration-1), previous_end)
+                except ValueError:
+                    reason = "PREVIOUS_CALENDAR_OUT_OF_RANGE"
+            comparable = set(window["scope_ids"]) if not reason and previous else set()
+            for day in previous:
+                values = rows.get(day, {}).get("perEtfUsd") or {}
+                if set(values)-members.keys():
+                    reason = "PREVIOUS_WINDOW_UNIVERSE_CONFLICT"
+                    comparable.clear()
+                    break
+                comparable &= {t for t, d in members.items() if d <= day and _number(values.get(t))}
+            comparable = sorted(comparable)
+            expected_scope = {t for t, d in members.items() if d <= latest}
+            qualified = bool(comparable) and not reason
+            now = math.fsum(rows[d]["perEtfUsd"][t] for d in current for t in comparable) if qualified else None
+            prior = math.fsum(rows[d]["perEtfUsd"][t] for d in previous for t in comparable) if qualified else None
+            coverage = ("BLOCKED" if not qualified else "COMPLETE"
+                        if set(comparable) == expected_scope else "PARTIAL")
+            window["comparison"] = {
+                "current_value": now, "previous_value": prior,
+                "change_usd": now-prior if qualified else None,
+                "scope_ids": comparable, "missing_fund_ids": sorted(expected_scope-set(comparable)),
+                "current_session_dates": window["session_dates"],
+                "previous_session_dates": [d.isoformat() for d in previous],
+                "coverage_state": coverage,
+                "window_semantics": "PREVIOUS_COMPLETED_SESSION" if label == "1D"
+                    else "ADJACENT_NONOVERLAPPING_EQUAL_CALENDAR_WINDOWS",
+                "reason": reason or ("INSUFFICIENT_COMPARABLE_PREVIOUS_HISTORY" if not qualified
+                    else "MISSING_FUNDS_EXCLUDED_FROM_BOTH_PERIODS" if coverage == "PARTIAL" else None),
+            }
     scope = horizons["1D"]["scope_ids"]
     state = horizons["1D"]["coverage_state"]
     values = rows[latest]["perEtfUsd"] or {}
@@ -145,10 +190,7 @@ def normalize(envelope, *, as_of_ms):
                "reported_zero_fund_count": None if state == "BLOCKED" else sum(values[t] == 0 for t in scope)}
     return {"metadata": common, "horizons": horizons, "breadth": breadth,
             "provider_aggregate_usd": rows[latest].get("netFlowUsd"),
-            "excluded_provider_fund_ids": excluded,
-            "balance": {"coverage_state": "BLOCKED", "current_level": None,
-                        "7D_delta": None, "30D_delta": None, "reason": "RELIABLE_FREE_BTC_BALANCE_HISTORY_UNAVAILABLE"},
-            "farside": {"role": "NON_BLOCKING_CROSS_CHECK", "state": "LOCAL_FETCH_BLOCKED"}}
+            "excluded_provider_fund_ids": excluded}
 
 
 def trading_session_windows(envelope, *, as_of_ms):
@@ -216,7 +258,7 @@ def add_to_pack(pack, envelope):
             **({k: result["metadata"][k] for k in ("retrieved_at_ms", "evidence_hash")}
                if "metadata" in result else {})})
     if "error" in result:
-        for metric in (FLOW, BREADTH, BALANCE):
+        for metric in (FLOW, BREADTH):
             block(metric, result["error"])
     else:
         common = {"asset": "BTC", **result["metadata"]}
@@ -226,11 +268,10 @@ def add_to_pack(pack, envelope):
             facts["items"].append({**common, "asset_fact_id": SOURCE+":"+metric,
                 "fact_type": metric, "metric_id": metric, "evidence": evidence,
                 "coverage_state": coverage,
-                "limitation": "PARTIAL_IS_SCOPED_NOT_TOTAL;BALANCE_IS_NOT_DERIVED_FROM_FLOW_OR_AUM"})
+                "limitation": "PARTIAL_IS_SCOPED_NOT_TOTAL"})
         for horizon, value in result["horizons"].items():
             if value["coverage_state"] != "COMPLETE":
                 block(FLOW+":"+horizon, value["reason"])
-        block(BALANCE, result["balance"]["reason"])
         if result["breadth"]["coverage_state"] != "COMPLETE":
             block(BREADTH, result["horizons"]["1D"]["reason"])
     for section in (facts, blockers):
@@ -244,7 +285,7 @@ def add_to_pack(pack, envelope):
         facts["coverage_state"] = "PARTIAL"
         if "reason_code" in facts:
             facts["upstream_reason_code"] = facts["reason_code"]
-        facts["reason_code"] = "BTC_ETF_FLOW_AVAILABLE_BALANCE_BLOCKED"
+        facts["reason_code"] = "BTC_ETF_FLOW_AVAILABLE"
     blockers["section_state"] = "BLOCKED"
 
 
@@ -274,9 +315,7 @@ def compact_for_bridge(pack):
         FLOW: rows,
         "breadth_columns": ["positive_fund_count", "negative_fund_count", "reported_zero_fund_count", "coverage_state", "scope_index"],
         BREADTH: [breadth[k] for k in ("positive_fund_count", "negative_fund_count", "reported_zero_fund_count", "coverage_state")]+[scope_index(breadth)],
-        BALANCE: "BLOCKED:RELIABLE_FREE_BTC_BALANCE_HISTORY_UNAVAILABLE",
-        "semantics": "Calendar-window sums; research only; retrieval vintage, not historical publication proof; balance not derived from flow/AUM/price.",
-        "farside": "NON_BLOCKING:LOCAL_FETCH_BLOCKED",
+        "semantics": "Calendar-window sums; research only; retrieval vintage, not historical publication proof.",
     })
     gaps = {h: {"missing_fund_ids": r["missing_fund_ids"], "reason": r["reason"]}
             for h, r in flow["evidence"].items() if r["coverage_state"] != "COMPLETE"}
