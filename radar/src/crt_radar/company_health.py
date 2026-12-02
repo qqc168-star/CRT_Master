@@ -302,7 +302,8 @@ def compact_health_dimensions(context):
         result["capital_engine"]["funding_lifecycle"] = [{**{k: deepcopy(e.get(k)) for k in (
             "event_id", "source_ref", "funding_stage", "settlement_time", "realized_accounting_state",
             "conditional_terms", "components", "effective_preferred_funding_cost", "deployment_attribution_state")},
-            **({"component_evidence": deepcopy(e["component_evidence"])} if "component_evidence" in e else {})}
+            **({"component_evidence": deepcopy(e["component_evidence"])} if "component_evidence" in e else {}),
+            **({"economic_competition": deepcopy(e["economic_competition"])} if "economic_competition" in e else {})}
             for e in engine["funding_lifecycle"]]
     if "reported_financing_facts" in engine:
         result["capital_engine"]["reported_financing_facts"] = deepcopy(engine["reported_financing_facts"])
