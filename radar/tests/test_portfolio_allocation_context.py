@@ -1408,6 +1408,55 @@ class QuantitativeEquityInspectionTests(unittest.TestCase):
                     self.assertEqual(residual_recovery_scenario(**{**args, field: value})["qualification"], "BLOCKED")
         self.assertEqual(residual_recovery_scenario(**{**args, "comparable_scope": False})["qualification"], "BLOCKED")
 
+    def test_btc_parity_frontier_reuses_v145_identity_and_friction(self):
+        from crt_radar.portfolio_allocation_context import btc_relative_recovery_scenario
+        args = dict(entry_mnav=.7, exit_mnav=.7, bps_growth_factor=1.,
+                    relative_cost_factor=.998**2, assumption_ref="V1.45-research-scenario",
+                    comparable_scope=True)
+        r = btc_relative_recovery_scenario(**args)
+        self.assertAlmostEqual(r["relative_net_btc"], .998**2)
+        self.assertAlmostEqual(r["required_exit_mnav"], .7/.998**2)
+        parity = btc_relative_recovery_scenario(**{**args, "exit_mnav": r["required_exit_mnav"]})
+        self.assertAlmostEqual(parity["relative_net_btc"], 1.)
+        # Lower entry mNAV is not an advantage when BPS/exit assumptions differ.
+        diluted = btc_relative_recovery_scenario(**{**args, "entry_mnav": .5,
+            "exit_mnav": .6, "bps_growth_factor": .7})
+        self.assertLess(diluted["relative_net_btc"], 1.)
+        self.assertEqual(r["qualification"], "RESEARCH_ONLY")
+        for k, v in (("entry_mnav", 0), ("exit_mnav", -1), ("bps_growth_factor", True),
+                     ("relative_cost_factor", None), ("relative_cost_factor", float("inf")),
+                     ("assumption_ref", ""), ("comparable_scope", False)):
+            self.assertEqual(btc_relative_recovery_scenario(**{**args,k:v})["qualification"], "BLOCKED")
+
+    def test_btc_parity_scenario_uses_recomputed_entry_and_rejects_changed_share_basis(self):
+        from test_treasury_valuation_context import inputs, NOW
+        from crt_radar.treasury_company_ct import build_treasury_valuation_context, ISSUERS
+        from crt_radar.portfolio_allocation_context import build_portfolio_allocation_context
+        p = {"generated_at_ms": NOW, "asset_facts": {"items": []}}
+        scenarios = {}
+        for asset in ("MSTR", "ASST"):
+            v = build_treasury_valuation_context(asset_id=asset, as_of_ms=NOW, **inputs(asset))
+            p["asset_facts"]["items"].append(dict(asset_id=asset, issuer_id=ISSUERS[asset],
+                fact_type="TREASURY_VALUATION_CONTEXT", evidence=v))
+            scenarios[asset] = dict(entry_mnav=999, exit_mnav=.8, bps_growth_factor=1.1,
+                relative_cost_factor=.998**2, assumption_ref="historical-test-assumption",
+                exit_share_basis_ref=v["current_observation"]["share_basis_ref"])
+        result = build_portfolio_allocation_context(pack=p, private_context=None,
+            inputs={"btc_relative_scenarios": scenarios})
+        view = result["common_equity_health"]["quantitative_inspection"]
+        for asset in ("MSTR", "ASST"):
+            row = view["btc_relative_competition"][asset]
+            self.assertEqual(row["qualification"], "RESEARCH_ONLY")
+            observed = next(x for x in view["rows"] if x["metric"]=="diluted_mnav")[asset]["value"]
+            self.assertEqual(row["entry_mnav"], observed)
+            self.assertAlmostEqual(row["relative_net_btc"], .8/observed*1.1*.998**2)
+            self.assertEqual(row["action_output"], "NONE")
+        scenarios["ASST"]["exit_share_basis_ref"] = "incompatible-warrant-scope"
+        view = build_common_equity_health(p, btc_relative_scenarios=scenarios)["quantitative_inspection"]
+        self.assertEqual(view["btc_relative_competition"]["ASST"]["qualification"], "BLOCKED")
+        self.assertEqual(view["btc_relative_competition"]["MSTR"]["qualification"], "RESEARCH_ONLY")
+        self.assertNotIn("btc_relative_competition", self.view(p))
+
     def test_formal_mnav_and_percentile_reuse_original_validator(self):
         from test_treasury_valuation_context import inputs, NOW
         from crt_radar.treasury_company_ct import build_treasury_valuation_context, ISSUERS
