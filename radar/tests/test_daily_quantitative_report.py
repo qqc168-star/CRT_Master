@@ -91,6 +91,43 @@ class DailyQuantitativeReportTests(unittest.TestCase):
         self.assertIn("net_residual_value_per_share", projected["dimensions"]["per_share_asset_engine"]["missing_evidence"])
         self.assertEqual(projected["contradictions"], [])
 
+    def test_both_issuers_project_original_sealed_health_without_recomputing(self):
+        p = strive_health_pack()
+        at = p["generated_at_ms"]
+        original = deepcopy(p)
+        report = build_report(p, generated_at_ms=at)
+        self.assertEqual(p, original)
+        for asset, section in (("MSTR", "Strategy 六維"), ("ASST", "ASST 六維")):
+            original_health = p["common_equity_health"]["assets"][asset]
+            rows = {r["metric"]: r for r in report["rows"] if r["section"] == section}
+            self.assertEqual(rows["health direction / counterevidence"]["value"]["direction"],
+                             original_health["health_direction"])
+            for name, dimension in original_health["company_health"]["dimensions"].items():
+                self.assertEqual(rows[name]["value"]["claims"], dimension["claims"])
+                self.assertEqual(rows[name]["value"]["direction"], dimension["direction"])
+            self.assertIn("economic health / stress", rows)
+            self.assertIn("confirmed payment cash coverage", rows)
+        self.assertIn("Strategy｜既有六維健康", render_markdown(report))
+        self.assertIn("Strive｜既有六維健康", render_markdown(report))
+        self.assertEqual(metric(report, "MSTR company health contradictions")["value"]["contradictions"],
+                         p["common_equity_health"]["assets"]["MSTR"]["company_health"]["capital_engine"]["contradictions"])
+        self.assertEqual(report["action_output"], "NONE")
+
+    def test_cross_issuer_health_row_and_provenance_never_pass(self):
+        p = strive_health_pack()
+        for tamper in ("row", "provenance"):
+            changed = deepcopy(p)
+            rows = changed["common_equity_health"]["assets"]
+            if tamper == "row":
+                rows["MSTR"] = deepcopy(rows["ASST"])
+            else:
+                h = rows["MSTR"]["company_health"]
+                h["provenance"]["foreign"] = [{"issuer_id": "CIK-0001920406"}]
+                h["context_hash"] = content_hash({k:v for k,v in h.items() if k != "context_hash"})
+            with self.subTest(tamper=tamper):
+                with self.assertRaisesRegex(ValueError, "REPORT_COMPANY_HEALTH_CONTEXT_INVALID"):
+                    build_report(seal(changed), generated_at_ms=p["generated_at_ms"])
+
     def test_report_rejects_malformed_or_unsealed_company_health(self):
         p = strive_health_pack()
         for broken in (None, {"assets": {}}):
