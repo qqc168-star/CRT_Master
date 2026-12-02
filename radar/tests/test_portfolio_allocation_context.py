@@ -1250,7 +1250,7 @@ class EconomicHealthCounterevidenceTests(unittest.TestCase):
         from copy import deepcopy
         from crt_radar.treasury_company_ct import build_fixed_obligation_windows
         from test_treasury_company_ct import burden, evidence, DAY
-        for case in ("confirmed", "conditional", "unqualified_cash", "unqualified_principal", "future"):
+        for case in ("confirmed", "conditional", "unqualified_cash", "unqualified_principal", "future", "different_cash_pool"):
             with self.subTest(case=case):
                 p = pack_for()
                 b = burden(CURRENT_TIME, usd_cash_usable_for_carry=True,
@@ -1258,11 +1258,15 @@ class EconomicHealthCounterevidenceTests(unittest.TestCase):
                     liquidity_valid_until_ms=REPLAY_TIME+DAY,
                     liquidity_validity_basis_ref="current",
                     liquidity_coverage_state="COMPLETE", liquidity_scope_ref="ALL_USABLE_LIQUIDITY")
+                current = p["asset_facts"]["items"][1]["evidence"]["current"]
+                b.update({k: current[k] for k in ("source_ref", "basis_ref", "cash_usability_basis_ref",
+                    "effective_time", "disclosure_time", "first_seen_time", "retrieval_time", "source_semantic")})
+                b["usd_cash_usd"] = 100 if case == "different_cash_pool" else current["usable_liquidity_usd"]
                 if case == "unqualified_cash":
                     b.pop("liquidity_scope_ref")
                 payment = evidence(CURRENT_TIME, source_class="SEC",
                     payment_reference="synthetic-payment", due_at_ms=REPLAY_TIME+20*DAY,
-                    amount_usd=150, amount_basis_ref="contract",
+                    amount_usd=550, amount_basis_ref="contract",
                     obligation_kind="DEBT_PRINCIPAL" if case == "unqualified_principal" else "DEBT_INTEREST",
                     recognition="UNDECLARED_TERMS_SCENARIO" if case == "conditional" else "CONFIRMED")
                 if case == "future":
