@@ -51,6 +51,50 @@ class BtcEtfIntakeTests(unittest.TestCase):
         self.assertEqual(r['breadth']['reported_zero_fund_count'], 10)
         self.assertEqual(r['balance']['coverage_state'], 'BLOCKED')
 
+    def test_optional_comparison_does_not_change_canonical_headlines(self):
+        d = fixture()
+        plain = self.normalize(d)
+        result = intake.normalize(envelope(d), as_of_ms=NOW, include_comparison=True)
+        comparisons = {label: window.pop("comparison") for label, window in result["horizons"].items()}
+        self.assertEqual(result, plain)
+        self.assertEqual(comparisons["1D"]["previous_session_dates"], ["2026-09-28"])
+        self.assertEqual(comparisons["1D"]["current_value"], 80)
+        self.assertEqual(comparisons["1D"]["previous_value"], 80)
+        self.assertEqual(comparisons["7D"]["current_value"], 400)
+        self.assertEqual(comparisons["7D"]["previous_value"], 400)
+        self.assertEqual(comparisons["7D"]["change_usd"], 0)
+        self.assertEqual(comparisons["30D"]["coverage_state"], "BLOCKED")
+        self.assertIsNone(comparisons["30D"]["change_usd"])
+        self.assertEqual(plain["horizons"]["30D"]["value"], 1680)
+
+    def test_prior_null_keeps_headline_but_comparison_uses_same_basket(self):
+        d = fixture()
+        d["days"][-2]["perEtfUsd"]["IBIT"] = None
+        r = intake.normalize(envelope(d), as_of_ms=NOW, include_comparison=True)
+        w = r["horizons"]["1D"]
+        self.assertEqual(w["value"], 80)
+        self.assertEqual(w["coverage_state"], "COMPLETE")
+        c = w["comparison"]
+        self.assertEqual(c["coverage_state"], "PARTIAL")
+        self.assertNotIn("IBIT", c["scope_ids"])
+        self.assertEqual(c["current_value"], -20)
+        self.assertEqual(c["previous_value"], -20)
+        self.assertEqual(c["change_usd"], 0)
+        self.assertIn("IBIT", c["missing_fund_ids"])
+
+    def test_previous_completed_session_skips_weekend_and_stale_comparison(self):
+        d = fixture()
+        d["days"].pop()
+        d["updatedThrough"] = "2026-09-28"
+        at = NOW-86400000
+        e = envelope(d)
+        e["retrieved_at_ms"] = at
+        r = intake.normalize(e, as_of_ms=at, include_comparison=True)
+        self.assertEqual(r["horizons"]["1D"]["comparison"]["previous_session_dates"], ["2026-09-25"])
+        stale = intake.normalize(e, as_of_ms=NOW, include_comparison=True)
+        self.assertEqual(stale["horizons"]["1D"]["comparison"]["reason"], "STALE_SOURCE")
+        self.assertIsNone(stale["horizons"]["1D"]["comparison"]["change_usd"])
+
     def test_null_is_not_zero_and_missing_fund_scope_is_constant(self):
         d = fixture(); d['days'][-2]['perEtfUsd']['IBIT'] = None
         r = self.normalize(d)
