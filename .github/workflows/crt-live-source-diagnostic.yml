@@ -214,6 +214,64 @@ jobs:
                       receipt["error"]=type(exc).__name__+": "+str(exc)[:200]
                       if hasattr(exc,"code"):receipt["http_status"]=exc.code
               raise ValueError("official CSV history routes did not qualify")
+          def full_h15_history(cutoff, preview, row):
+              # Official complete release archive from the H15 Choose page.
+              # BYP/custom downloads were retired; this is a public research capture.
+              import zipfile, xml.etree.ElementTree as ET
+              endpoint="https://www.federalreserve.gov/datadownload/Output.aspx?filetype=zip&rel=H15"
+              receipt={"route":"FED_H15_FULL_SDMX","url":endpoint,"state":"BLOCKED"}
+              row.setdefault("history_attempts",[]).append(receipt)
+              try:
+                  target=root/"H15-full-original.zip"
+                  digest=hashlib.sha256();size=0
+                  with urlopen(Request(endpoint,headers={"User-Agent":"CRT-Research-Diagnostic/1.0","Accept":"application/zip"}),timeout=45) as response:
+                      receipt.update(http_status=response.status,final_url=response.geturl())
+                      if urlsplit(response.geturl()).hostname!="www.federalreserve.gov":raise ValueError("archive origin invalid")
+                      with target.open("xb") as out:
+                          while True:
+                              chunk=response.read(1024*1024)
+                              if not chunk:break
+                              size+=len(chunk)
+                              if size>100*1024*1024:raise ValueError("archive exceeds 100MiB bound")
+                              out.write(chunk);digest.update(chunk)
+                  receipt.update(retrieved_at_ms=int(time.time()*1000),sha256=digest.hexdigest(),bytes=size)
+                  if not zipfile.is_zipfile(target):raise ValueError("not a ZIP archive")
+                  values={};matched=0;active=False
+                  with zipfile.ZipFile(target) as z:
+                      members=[m for m in z.infolist() if Path(m.filename).name.casefold()=="h15_data.xml"]
+                      if len(members)!=1 or members[0].file_size>800*1024*1024:raise ValueError("unique bounded H15 XML member not found")
+                      receipt.update(member=members[0].filename,member_bytes=members[0].file_size)
+                      with z.open(members[0]) as stream:
+                          for event,elem in ET.iterparse(stream,events=("start","end")):
+                              tag=elem.tag.split("}")[-1].casefold()
+                              attrs={k.split("}")[-1].casefold():v for k,v in elem.attrib.items()}
+                              if tag=="series" and event=="start":
+                                  active=attrs.get("series_name") in ("RIFLGFCY10_XII_N.B","H15/H15/RIFLGFCY10_XII_N.B")
+                                  if active:matched+=1;receipt["series_metadata"]=attrs
+                              elif tag=="obs" and event=="end" and active:
+                                  day=parse_day(attrs.get("time_period",""))
+                                  if day is None or day in values:raise ValueError("invalid/duplicate SDMX day")
+                                  v=attrs.get("obs_value","")
+                                  if v.upper() in ("","ND","NA","N/A","."):values[day]=None
+                                  else:
+                                      value=float(v)
+                                      if not math.isfinite(value):raise ValueError("nonfinite SDMX observation")
+                                      values[day]=value
+                              elif tag=="series" and event=="end":active=False
+                              if event=="end":elem.clear()
+                  if matched!=1:raise ValueError("exact DFII10 series not unique")
+                  mismatches=[d for d,v in preview if values.get(d)!=v]
+                  receipt["overlap_mismatches"]=mismatches
+                  if mismatches:raise ValueError("SDMX/H15 preview overlap differs")
+                  valid=sorted((d,v) for d,v in values.items() if v is not None and d<=cutoff)
+                  if len(valid)<21 or valid[-1][0]!=cutoff:raise ValueError("SDMX history incomplete through preview cutoff")
+                  receipt.update(state="OVERLAP_VERIFIED",overlap_count=len(preview),valid_rows_through_cutoff=len(valid))
+                  row["history_route"]="FED_H15_FULL_SDMX"
+                  return valid
+              except Exception as exc:
+                  receipt["error"]=type(exc).__name__+": "+str(exc)[:200]
+                  if hasattr(exc,"code"):receipt["http_status"]=exc.code
+                  raise
           def probe(item):
               key,(url,marker)=item
               row={"series":key,"url":url,"state":"BLOCKED"}
@@ -254,7 +312,7 @@ jobs:
                       row["h15_preview_observations"]=len(values)
                       if len(values)<10:raise ValueError("insufficient H15 overlap to validate upstream")
                       cutoff=values[-1][0]
-                      values=official_csv_history(key,cutoff,values,row)
+                      values=(full_h15_history(cutoff,values,row) if key=="DFII10" else official_csv_history(key,cutoff,values,row))
                   if len(values)<21:raise ValueError("21 observations not available")
                   values=values[-21:]
                   last,first=values[-1],values[0]
