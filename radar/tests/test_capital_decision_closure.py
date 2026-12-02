@@ -350,6 +350,28 @@ class TransportClosureTests(unittest.TestCase):
         self.rec = recommendation(item("WAIT"))
         self.envelope = c.build_envelope(self.payload, self.source, at_ms=NOW)
 
+    def test_public_digest_wallet_prefix_collision_preserves_privacy(self):
+        # Deterministic collision of the broad wallet-prefix sensor with a
+        # canonical public SHA-256 lineage value. No actual private content.
+        value = "bc1" + "a" * 61
+        self.assertIsNotNone(c.SENSITIVE.search(value))
+        for field in ("evidence_lineage", "source_hash", "context_hash", "evidence_hash",
+                      "source_evidence_pack_hash", "handoff_hash", "semantic_wake_key"):
+            c._privacy({field: value})
+        c._privacy({"event": {"event_id": value}})
+        for obj in (
+            {"source_ref": value}, {"event_id": value},
+            {"context_hash": value + "g"}, {"context_hash": "prefix " + value},
+            {"context_hash": "0x" + "a" * 40},
+            {"context_hash": "U1234567"},
+            {"context_hash": "sk-" + "a" * 24},
+            {"context_hash": "synthetic@example.invalid"},
+            {"account_number": value},
+        ):
+            with self.subTest(obj=obj):
+                with self.assertRaisesRegex(ValueError, "PRIVATE_(TEXT|FIELD)_FORBIDDEN"):
+                    c._privacy(obj)
+
     def test_representative_full_projection_capacity_and_privacy(self):
         validate_request_envelope(self.envelope)
         size = len(self.envelope["request_body"]["input"].encode())

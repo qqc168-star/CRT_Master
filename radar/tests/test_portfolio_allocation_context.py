@@ -1190,6 +1190,111 @@ class StrategicBtcPortfolioIntegrationTests(
         )
 
 
+class EconomicHealthCounterevidenceTests(unittest.TestCase):
+    def bound_case(self):
+        from copy import deepcopy
+        p = pack_for(mstr_btc=(100, 90), mstr_shares=(100, 60),
+                     mstr_claims=(3_000_000, 3_000_000), mstr_carry=(300_000, 300_000),
+                     mstr_liquidity=(450, 500))
+        ri = residual_inputs(mstr_prices=(80_000, 70_000))
+        for label in ("previous", "current"):
+            asset = p["asset_facts"]["items"][0]["evidence"][label]
+            burden = p["asset_facts"]["items"][1]["evidence"][label]
+            burden["debt_principal_usd"] = 1_000_000
+            ri["MSTR"][label].update(deepcopy({k: v for k, v in asset.items()
+                if k in ("issuer_id", "source_ref", "verification_state", "effective_time", "disclosure_time",
+                         "first_seen_time", "retrieval_time", "basis_ref", "source_semantic")}))
+        return p, ri
+
+    def test_source_bound_risk_reverses_legacy_positive_direction(self):
+        p, ri = self.bound_case()
+        legacy = build_common_equity_health(p, residual_inputs(mstr_prices=(80_000, 70_000)))["assets"]["MSTR"]
+        self.assertEqual(legacy["health_direction"], "IMPROVING")
+        health = build_common_equity_health(p, ri)
+        row = health["assets"]["MSTR"]
+        self.assertGreater(row["btc_per_diluted_share_change_pct"], 0)
+        self.assertGreater(row["net_residual_value_per_diluted_share_change_pct"], 0)
+        econ = row["economic_health"]
+        self.assertAlmostEqual(econ["previous"]["current"]["nominal_claim_coverage"], 8000450 / 3000000)
+        self.assertAlmostEqual(econ["current"]["current"]["nominal_claim_coverage"], 6300500 / 3000000)
+        self.assertAlmostEqual(econ["current"]["current"]["annual_carry_pct_of_core_assets"], 100 * 300000 / 6300500)
+        self.assertAlmostEqual(econ["current"]["current"]["debt_principal_coverage"], 6300500 / 1000000)
+        self.assertAlmostEqual(econ["current"]["static_carry_months"], 12 * 500 / 300000)
+        stress = econ["current"]["stress"][-1]
+        self.assertAlmostEqual(stress["nominal_claim_coverage"], 3150500 / 3000000)
+        self.assertAlmostEqual(stress["residual_usd_per_share"], 150500 / 60)
+        self.assertEqual(set(econ["comparison"]["adverse"]),
+                         {"nominal_claim_coverage", "annual_carry_pct_of_core_assets"})
+        self.assertEqual(row["health_direction"], "BLOCKED")
+        self.assertIn("ECONOMIC_BURDEN_COUNTEREVIDENCE_REQUIRES_ANALYST", row["health_reasons"])
+        self.assertEqual(row["action_output"], "NONE")
+        compact = compact_portfolio_allocation_context_for_bridge({"common_equity_health": health})
+        self.assertEqual(compact["common_equity_health"]["assets"]["MSTR"]["economic_health"]["comparison"],
+                         econ["comparison"])
+        self.assertEqual(health["assets"]["ASST"]["economic_health"]["current"]["state"], "BLOCKED")
+
+    def test_unbound_future_or_inconsistent_basis_does_not_create_risk_comparison(self):
+        for case in ("future", "cash_basis", "other_issuer"):
+            with self.subTest(case=case):
+                p, ri = self.bound_case()
+                if case == "future":
+                    ri["MSTR"]["current"]["retrieval_time"] = REPLAY_TIME + 1
+                elif case == "cash_basis":
+                    p["asset_facts"]["items"][1]["evidence"]["previous"]["cash_usability_basis_ref"] = "different"
+                else:
+                    ri["MSTR"]["current"]["issuer_id"] = ISSUER["ASST"]
+                econ = build_common_equity_health(p, ri)["assets"]["MSTR"]["economic_health"]
+                self.assertEqual(econ["comparison"]["state"], "BLOCKED")
+
+    def test_confirmed_payment_gap_blocks_positive_health_independently_of_residual(self):
+        from copy import deepcopy
+        from crt_radar.treasury_company_ct import build_fixed_obligation_windows
+        from test_treasury_company_ct import burden, evidence, DAY
+        for case in ("confirmed", "conditional", "unqualified_cash", "unqualified_principal", "future", "different_cash_pool"):
+            with self.subTest(case=case):
+                p = pack_for()
+                b = burden(CURRENT_TIME, usd_cash_usable_for_carry=True,
+                    cash_usability_basis_ref="cash-use",
+                    liquidity_valid_until_ms=REPLAY_TIME+DAY,
+                    liquidity_validity_basis_ref="current",
+                    liquidity_coverage_state="COMPLETE", liquidity_scope_ref="ALL_USABLE_LIQUIDITY")
+                current = p["asset_facts"]["items"][1]["evidence"]["current"]
+                b.update({k: current[k] for k in ("source_ref", "basis_ref", "cash_usability_basis_ref",
+                    "effective_time", "disclosure_time", "first_seen_time", "retrieval_time", "source_semantic")})
+                b["usd_cash_usd"] = 100 if case == "different_cash_pool" else current["usable_liquidity_usd"]
+                if case == "unqualified_cash":
+                    b.pop("liquidity_scope_ref")
+                payment = evidence(CURRENT_TIME, source_class="SEC",
+                    payment_reference="synthetic-payment", due_at_ms=REPLAY_TIME+20*DAY,
+                    amount_usd=550, amount_basis_ref="contract",
+                    obligation_kind="DEBT_PRINCIPAL" if case == "unqualified_principal" else "DEBT_INTEREST",
+                    recognition="UNDECLARED_TERMS_SCENARIO" if case == "conditional" else "CONFIRMED")
+                if case == "future":
+                    payment["retrieval_time"] = REPLAY_TIME+1
+                windows = build_fixed_obligation_windows(burden=b, obligations=[payment],
+                    issuer_id=ISSUER["MSTR"], as_of_ms=REPLAY_TIME)
+                # Preserve the existing independently calculated dated-obligation organ.
+                p["asset_facts"]["items"][1]["evidence"]["fixed_obligation_windows"] = deepcopy(windows)
+                row = build_common_equity_health(p, residual_inputs())["assets"]["MSTR"]
+                if case == "confirmed":
+                    self.assertEqual(windows["first_proven_shortfall_date_ms"], payment["due_at_ms"])
+                    self.assertEqual(row["health_direction"], "BLOCKED")
+                    self.assertIn("CONFIRMED_PAYMENT_CASH_SHORTFALL_REQUIRES_ANALYST", row["health_reasons"])
+                else:
+                    self.assertEqual(row["health_direction"], "IMPROVING")
+                    self.assertNotIn("CONFIRMED_PAYMENT_CASH_SHORTFALL_REQUIRES_ANALYST", row["health_reasons"])
+
+    def test_zero_claims_are_not_infinite_or_zero_coverage(self):
+        p, ri = self.bound_case()
+        burden = p["asset_facts"]["items"][1]["evidence"]["current"]
+        burden.update(senior_claims_usd=0, debt_principal_usd=0, annual_carry_usd=0)
+        econ = build_common_equity_health(p, ri)["assets"]["MSTR"]["economic_health"]["current"]
+        self.assertIsNone(econ["current"]["nominal_claim_coverage"])
+        self.assertIsNone(econ["current"]["debt_principal_coverage"])
+        self.assertEqual(econ["current"]["annual_carry_pct_of_core_assets"], 0)
+        self.assertIsNone(econ["static_carry_months"])
+
+
 class QuantitativeEquityInspectionTests(unittest.TestCase):
     """Only the new composition/sensitivity boundary; reuse existing fixtures."""
 
