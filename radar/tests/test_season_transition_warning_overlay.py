@@ -202,12 +202,47 @@ def build(**overrides) -> dict:
         "transition_diagnostic": transition_diagnostic(),
         "generated_at_ms": NOW_MS,
         "institutional_flow_context": flow_context(),
+        "legacy_replay": True,
     }
     values.update(overrides)
     return build_season_transition_warning_overlay(**values)
 
 
 class SeasonTransitionWarningOverlayTests(unittest.TestCase):
+    def test_active_policy_does_not_use_retired_etf_windows_or_formal_l3_as_gate(self):
+        first = build(legacy_replay=False)
+        self.assertEqual(first["research_policy"], "S07C_CONTEXT_ONLY_ANALYST_REVIEW")
+        self.assertEqual(first["scenario"]["id"], "SCENARIO_2")
+        self.assertEqual(first["lights"]["institutional_flow"]["score"], build()["lights"]["institutional_flow"]["score"])
+        raw = first["lights"]["institutional_flow"]["raw_metrics"]
+        self.assertFalse(raw["used_in_research_upgrade"])
+        self.assertNotIn("windows", raw)
+        self.assertNotIn("event_research_coordinates", first["lights"]["price_structure"]["raw_metrics"])
+        for context in (None, flow_context((1, -1, -1)), flow_context((-1, -1, -1))):
+            overlay = build(legacy_replay=False, institutional_flow_context=context)
+            self.assertEqual(overlay, first)
+        changed = build(legacy_replay=False, formal_candidate=candidate(etp_score=-90.0))
+        self.assertEqual(changed["scenario"], first["scenario"])
+        self.assertEqual(changed["gate_core_veto"], first["gate_core_veto"])
+        self.assertEqual(validate_season_transition_warning_overlay(first), [])
+        self.assertIsNone(first["formal_season"])
+
+    def test_active_candidate_is_not_confirmed_and_preserves_control_reversal(self):
+        active = build(legacy_replay=False, btc_control_transfer_validation={
+            "state": "READY_FOR_ANALYST", "research_state": "CONTROL_TRANSFER_CANDIDATE_FAILED"})
+        self.assertEqual(active["scenario"]["id"], "SCENARIO_3")
+        self.assertIn("POST_C_CONTROL_TRANSFER_CANDIDATE_FAILED",
+            active["lights"]["conflict_veto"]["raw_metrics"]["decisive_veto_evidence"])
+        no_support = build(legacy_replay=False, formal_candidate=candidate(
+            price_scores=(-70., -70., -70.), cvd_score=-70.))
+        self.assertEqual(no_support["scenario"]["id"], "SCENARIO_0")
+        self.assertFalse(no_support["historical_replay"]["spring_transition_signal_active"])
+        legacy = build(legacy_replay=True, generated_at_ms=NOW_MS-60_000)
+        migrated = build(legacy_replay=False, previous_overlay=legacy)
+        self.assertEqual(migrated["evidence_momentum"], "BASELINE_PENDING")
+        self.assertIsNone(migrated["lights"]["price_structure"]["delta_score"])
+        self.assertEqual(migrated["historical_replay"]["warning_onset_ms"], NOW_MS)
+
     def test_absorption_label_alone_is_not_a_conflict_and_input_is_preserved(self):
         for state in ("NOT_SUPPORTED", "INCONCLUSIVE"):
             with self.subTest(state=state):
@@ -413,7 +448,7 @@ class SeasonTransitionWarningOverlayTests(unittest.TestCase):
             btc_entry_gate=entry_gate(),
             transition_diagnostic=transition_diagnostic(),
             generated_at_ms=NOW_MS - 60_000,
-            institutional_flow_context=flow_context(),
+            institutional_flow_context=flow_context(), legacy_replay=True,
         )
         overlay = build(previous_overlay=previous)
 
