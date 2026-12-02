@@ -1,9 +1,11 @@
 """Synthetic component-clock regressions for existing Source Gate policies."""
 from datetime import datetime, timedelta, timezone
 import unittest
+from io import BytesIO
+from unittest.mock import patch
 
 from crt_radar.source_gate_runner import (
-    _assert_parsed_fresh, ContractViolation, StaleData,
+    _assert_parsed_fresh, _http_get, ContractViolation, StaleData,
     parse_macro_context, parse_rates_context, parse_credit_liquidity_context,
     default_registry_path,
 )
@@ -38,10 +40,36 @@ class CompositeMacroFreshnessTests(unittest.TestCase):
             effr=csv_history("EFFR", 2, NOW, 4),
             core_pce=monthly_history("PCEPILFE", 13, NOW-timedelta(days=90)))
         result = parse_macro_context(payload)
-        with self.assertRaisesRegex(StaleData, "PCEPILFE"):
+        with self.assertRaisesRegex(ContractViolation, "PCEPILFE: MONTHLY_RELEASE_CLOCK_UNVERIFIED"):
             self.check("MACRO_CONTEXT",result)
         payload["core_pce"] = monthly_history("PCEPILFE", 13, NOW)
         self.check("MACRO_CONTEXT",parse_macro_context(payload))
+
+    def test_monthly_period_does_not_prove_release_staleness(self):
+        # October observations may be the latest releases on December 2.
+        # The CSV provides no release clock, so remain blocked, not STALE.
+        now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        oct1 = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        payload = dict(core_cpi=monthly_history("CPILFESL", 13, oct1),
+            unemployment=monthly_history("UNRATE", 15, oct1, 4),
+            effr=csv_history("EFFR", 2, now, 4),
+            core_pce=monthly_history("PCEPILFE", 13, oct1))
+        with self.assertRaisesRegex(ContractViolation, "MONTHLY_RELEASE_CLOCK_UNVERIFIED") as result:
+            _assert_parsed_fresh(parse_macro_context(payload),
+                spec=REGISTRY.by_input_family("MACRO_CONTEXT"),
+                now_ms=int(now.timestamp()*1000))
+        self.assertNotIsInstance(result.exception, StaleData)
+
+    def test_transport_error_identifies_failed_component_without_partial_success(self):
+        spec = REGISTRY.by_input_family("MACRO_CONTEXT")
+        with patch("crt_radar.source_gate_runner.urllib.request.urlopen",
+                   side_effect=[BytesIO(b"observation_date,CPILFESL\n2026-10-01,100\n"),
+                                TimeoutError("read timed out")]):
+            fetched = _http_get(spec, max_attempts=1)
+        self.assertEqual(fetched.status, "ERROR")
+        self.assertIsNone(fetched.payload)
+        second_component = list(spec.raw["endpoints"])[1]
+        self.assertIn(f"component={second_component}: TimeoutError", fetched.error)
 
     def test_missing_calendar_month_cannot_shift_macro_windows(self):
         # FRED official tables /data/CPILFESL and /data/UNRATE show missing
