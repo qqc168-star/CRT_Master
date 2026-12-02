@@ -393,8 +393,16 @@ def _health_row(pack: dict[str, Any], asset: str, residual_inputs: dict[str, Any
         as_of = pack.get("generated_at_ms")
         cash = _number(payment_windows.get("qualified_usable_liquidity_usd"))
         confirmed = payment_windows.get("confirmed", [])
+        liquidity = payment_windows.get("liquidity_evidence")
+        # Reject a mismatched cash pool or a copied shortfall from another
+        # snapshot; the underlying CT organ already validates payment rights.
+        cash_matches = (ct_visible(current_burden) and isinstance(liquidity, dict)
+                        and all(liquidity.get(k) == current_burden.get(k) for k in
+                                ("source_ref", "effective_time", "coverage_basis",
+                                 "cash_usability_basis_ref", "usable_liquidity_usd"))
+                        and cash == _number(liquidity.get("usable_liquidity_usd")))
         if (type(due) is int and type(as_of) is int and as_of < due <= as_of + 180*86_400_000
-                and cash is not None and cash >= 0 and isinstance(confirmed, list)):
+                and cash is not None and cash >= 0 and cash_matches and isinstance(confirmed, list)):
             included = [r for r in confirmed if type(r.get("due_at_ms")) is int and r["due_at_ms"] <= due]
             amounts = [_number(r.get("amount_usd")) for r in included]
             if (included and all(v is not None and v >= 0 for v in amounts)
