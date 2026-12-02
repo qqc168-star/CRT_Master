@@ -304,23 +304,30 @@ def build_report(pack, *, context=None, forecast=None, original_pre=None, genera
                 "200WMA previous completed week", "200WMA weekly difference"):
             add("週線／鏈上", name, reason="COMPLETED_WEEKLY_ARCHIVE_NOT_SUPPLIED")
 
+    # Reuse canonical calendar-window research intake; the historical
+    # 5/20/60-session calculator remains available for explicit replay only.
     etf = context.get("btc_etf_archive")
     if etf:
         try:
             if not any(f.get("source_id") == btc_etf_intake.SOURCE and f.get("evidence_hash") == etf.get("evidence_hash")
                     for f in pack.get("asset_facts",{}).get("items",[])):
                 raise ValueError("ETF_ARCHIVE_NOT_BOUND_TO_PACK")
-            windows = btc_etf_intake.trading_session_windows(etf, as_of_ms=cutoff)
-            ref = windows["metadata"]
-            for n, window in windows["windows"].items():
-                add("ETF／現貨", f"ETF {n} completed sessions", window["value"], "USD", evidence=[ref],
+            normalized = btc_etf_intake.normalize(etf, as_of_ms=cutoff)
+            ref = normalized["metadata"]
+            daily = next(r["perEtfUsd"] or {} for r in json.loads(etf["raw_json"])["days"]
+                         if r["date"] == ref["source_as_of_date"])
+            for label, window in normalized["horizons"].items():
+                details = dict(window)
+                if label == "1D" and window["value"] is not None:
+                    details["latest_fund_usd"] = {t: daily[t] for t in window["scope_ids"]}
+                add("ETF／現貨", f"ETF {label} calendar flow", window["value"], "USD", evidence=[ref],
                     basis=window["window_semantics"], state="RESEARCH_ONLY" if window["value"] is not None else "BLOCKED",
-                    reason=window["reason"], inputs=window)
-        except (ValueError, KeyError, TypeError) as exc:
-            add("ETF／現貨", "ETF 5/20/60 sessions", reason=str(exc))
+                    reason=window["reason"], inputs=details)
+        except (ValueError, KeyError, TypeError, OverflowError, StopIteration) as exc:
+            add("ETF／現貨", "ETF calendar flows", reason=str(exc))
     else:
-        for n in (5,20,60):
-            add("ETF／現貨", f"ETF {n} completed sessions", unit="USD", reason="TFTC_ARCHIVE_NOT_SUPPLIED")
+        for label in ("1D", "7D", "30D"):
+            add("ETF／現貨", f"ETF {label} calendar flow", unit="USD", reason="TFTC_ARCHIVE_NOT_SUPPLIED")
 
     # CT normalized facts remain separate from reported snapshots and the
     # current-price valuation trial. No debt/cash deduction enters mNAV.
@@ -564,7 +571,10 @@ def render_markdown(report):
             lines.append("| "+" | ".join(map(cell,(row["metric"],shown,row["unit"],qualification+"；"+row["basis"])))+" |")
             if row["metric"].startswith("ETF ") and row.get("inputs"):
                 w=row["inputs"]
-                notes.append(f"{row['metric']} 前期：{w.get('previous_value')} USD；變化：{w.get('change_usd')} USD；同範圍基金：{cell(w.get('scope_ids'))}。")
+                if "previous_value" in w:
+                    notes.append(f"{row['metric']} 前期：{w.get('previous_value')} USD；變化：{w.get('change_usd')} USD；同範圍基金：{cell(w.get('scope_ids'))}。")
+                else:
+                    notes.append(f"{row['metric']} 交易日：{cell(w.get('session_dates'))}；覆蓋：{cell(w.get('coverage_state'))}；同範圍基金：{cell(w.get('scope_ids'))}。")
         lines.append("")
         lines.extend(note+"\n" for note in notes)
     def selected(*sections):
@@ -578,7 +588,7 @@ def render_markdown(report):
         lines.append("原 PRE 主劇本："+cell(original["content"]["main_scenario"])+"\n")
     lines.append("## 3. 鏈上、RSI、50WMA、200WMA\n")
     table(selected("週線／鏈上"))
-    lines.append("## 4. ETF 5／20／60 交易日與現貨需求\n")
+    lines.append("## 4. ETF 1／7／30 日曆日與現貨需求\n")
     table(selected("ETF／現貨"))
     lines.append("## 5. 槓桿、Funding、強平及逐項解讀\n")
     table(selected("槓桿"))
@@ -616,7 +626,11 @@ def render_markdown(report):
             value=display(row)
             if row["metric"].startswith("ETF ") and row.get("inputs",{}):
                 funds=row["inputs"].get("by_fund",{})
-                value=str(value)+"; "+"; ".join(f"{t}: {v['current_usd']} / 前期 {v['previous_usd']}" for t,v in sorted(funds.items()))
+                if funds:
+                    value=str(value)+"; "+"; ".join(f"{t}: {v['current_usd']} / 前期 {v['previous_usd']}" for t,v in sorted(funds.items()))
+                latest = row["inputs"].get("latest_fund_usd", {})
+                if latest:
+                    value=str(value)+"; "+"; ".join(f"{t}: {v}" for t,v in sorted(latest.items()))
             refs="; ".join(str(r.get("source_ref") or r.get("source_url") or r.get("source_id")) for r in row["evidence"])
             clocks=[]
             for ref in row["evidence"]:
