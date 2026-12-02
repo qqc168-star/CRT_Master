@@ -113,10 +113,12 @@ def _http_get(
     endpoint_transports = spec.raw.get("endpoint_transports", {})
     started = time.perf_counter()
     last_error: Exception | None = None
+    failed_component: str | None = None
     for attempt in range(1, max_attempts + 1):
         try:
             fetched_payloads: dict[str, Any] = {}
             for key, endpoint in endpoints.items():
+                failed_component = key if endpoint_map is not None else None
                 request = urllib.request.Request(
                     endpoint,
                     headers={"User-Agent": USER_AGENT, "Accept": "application/json,text/csv,*/*"},
@@ -148,7 +150,8 @@ def _http_get(
         "ERROR",
         elapsed_ms=(time.perf_counter() - started) * 1000,
         attempts=attempt,
-        error=f"{type(last_error).__name__}: {last_error}",
+        error=(f"component={failed_component}: " if failed_component is not None else "")
+        + f"{type(last_error).__name__}: {last_error}",
     )
 
 
@@ -800,6 +803,11 @@ def _assert_parsed_fresh(parsed: dict[str, Any], *, spec: SourceSpec, now_ms: in
         try:
             _assert_fresh(observed, now_ms=now_ms, max_age_seconds=spec.max_age_seconds)
         except StaleData as exc:
+            # Monthly FRED dates identify a reference period, not release or
+            # vintage visibility. Keep the existing age bound fail-closed,
+            # but do not claim that an unverified release is actually stale.
+            if spec.parser_id == "FRED_MACRO_CONTEXT_V1" and component in {"CPILFESL", "UNRATE", "PCEPILFE"}:
+                raise ContractViolation(component + ": MONTHLY_RELEASE_CLOCK_UNVERIFIED") from exc
             raise StaleData(component + ": " + str(exc)) from exc
         except ContractViolation as exc:
             raise ContractViolation(component + ": " + str(exc)) from exc
