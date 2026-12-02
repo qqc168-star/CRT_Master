@@ -31,7 +31,7 @@ from .portfolio_allocation_context import HEALTH_SCHEMA_VERSION, build_common_eq
 
 SCHEMA = "CRT_DAILY_QUANTITATIVE_REPORT_V0.1"
 SECTIONS = ("BTC 市場", "週線／鏈上", "宏觀", "ETF／現貨", "槓桿",
-            "Strive ①", "Strive ②", "Strive ③", "Strive ④", "Strive ⑤", "結論")
+            "Strategy 六維", "Strive ①", "Strive ②", "Strive ③", "Strive ④", "Strive ⑤", "ASST 六維", "結論")
 DAY = 86_400_000
 COMPARISON_WEEKS = (("quarter", 13), ("month", 4), ("week", 1))
 
@@ -46,7 +46,7 @@ def _iso(ms):
 
 def _provenance(record):
     return {k: deepcopy(record.get(k)) for k in (
-        "source_id", "source_ref", "source_url", "evidence_hash", "source_evidence",
+        "asset_id", "issuer_id", "source_id", "source_ref", "source_url", "evidence_hash", "source_evidence",
         "effective_time", "disclosure_time", "first_seen_time", "retrieval_time",
         "observed_at_ms", "available_at_ms", "retrieved_at_ms", "validated_at_ms",
         "quality_state", "basis_ref", "source_semantic", "share_basis", "currency",
@@ -78,24 +78,30 @@ def _fact(pack, kind, section=None):
     return rows[0].get("evidence", {}) if rows else {}
 
 
-def _report_company_health(pack):
+def _report_company_health(pack, asset="ASST"):
+    if asset not in ISSUERS:
+        raise ValueError("REPORT_COMPANY_HEALTH_CONTEXT_INVALID")
     if "common_equity_health" not in pack:
-        return build_common_equity_health(pack)["assets"]["ASST"]["company_health"]
+        return build_common_equity_health(pack)["assets"][asset]["company_health"]
 
     # Reuse the sealed producer's comparison, including qualified residual inputs.
     try:
         common = pack["common_equity_health"]
-        row = common["assets"]["ASST"]
+        row = common["assets"][asset]
         health = row["company_health"]
         material = {key: value for key, value in health.items() if key != "context_hash"}
         valid = (
             common["schema_version"] == row["schema_version"] == HEALTH_SCHEMA_VERSION
-            and row["asset_id"] == "ASST"
+            and row["asset_id"] == asset
             and health["as_of_ms"] == pack["generated_at_ms"]
             and isinstance(health["dimensions"], dict)
             and set(health["dimensions"]) == set(DIMENSIONS)
             and isinstance(health["capital_engine"]["contradictions"], list)
             and isinstance(health["provenance"], dict)
+            and all(isinstance(records, list) and all(isinstance(r, dict)
+                and r.get("issuer_id") in (None, ISSUERS[asset])
+                and r.get("asset_id") in (None, asset, "BTC") for r in records)
+                for records in health["provenance"].values())
             and content_hash(material) == health["context_hash"]
         )
     except (AttributeError, KeyError, TypeError) as exc:
@@ -513,12 +519,42 @@ def build_report(pack, *, context=None, forecast=None, original_pre=None, genera
         state=narrative["state"], reason=narrative.get("reason"), basis="原文、錨、反證、改判與到期保持凍結；不產生新預測")
     add("結論", "market direction / invalidation / capital posture", summary or None,
         state=narrative["state"], reason=narrative.get("reason"), basis="分析者原判斷；無機器交易資格")
-    health = _report_company_health(pack)
-    add("結論", "company health contradictions", {"dimensions":{k:{f:v.get(f) for f in (
-        "direction","reason","interpretation_state","missing_evidence")} for k,v in health["dimensions"].items()},
-        "contradictions":health["capital_engine"]["contradictions"]},
-        evidence=[r for records in health.get("provenance",{}).values() for r in records],
-        basis="重用既有六維公司健康；沒有新健康分數或固定配置結論")
+    # Reuse #170's two-issuer projection, keeping #177's sealed comparison
+    # and #180's economic counterevidence. No parallel health computation.
+    common = pack.get("common_equity_health")
+    if "common_equity_health" not in pack:
+        common = build_common_equity_health(pack)
+    for asset, section in (("MSTR", "Strategy 六維"), ("ASST", "ASST 六維")):
+        health = _report_company_health(pack, asset)
+        row = common["assets"][asset]
+        provenance = [r for records in health.get("provenance", {}).values() for r in records]
+        for name, dimension in health["dimensions"].items():
+            add(section, name, {k: deepcopy(dimension.get(k)) for k in
+                ("claims", "direction", "state", "reason", "interpretation_state", "missing_evidence")},
+                "existing claims", evidence=provenance,
+                state="BLOCKED" if dimension.get("direction") == "BLOCKED" else "RESEARCH_ONLY",
+                basis="原CT六維比較；來源資格與原比較窗口不變")
+        add(section, "health direction / counterevidence", {"direction":row.get("health_direction"),
+            "reasons":row.get("health_reasons", []), "blockers":row.get("blockers", [])},
+            evidence=provenance, state="BLOCKED" if row.get("health_direction") == "BLOCKED" else "RESEARCH_ONLY",
+            basis="原健康方向及反證；不等於買入資格")
+        econ = row.get("economic_health", {})
+        current = econ.get("current", {})
+        if current.get("state") == "RESEARCH_ONLY":
+            add(section, "economic health / stress", {k:deepcopy(current.get(k)) for k in
+                ("current", "stress", "static_carry_months", "basis", "effective_time", "source_refs")},
+                evidence=provenance, basis="原經濟健康情境；名目覆蓋及靜態息費，非實際清算或存續保證")
+        else:
+            add(section, "economic health / stress", reason="SOURCE_BOUND_ECONOMIC_HEALTH_UNAVAILABLE")
+        windows = health["dimensions"]["liquidity_buffer"].get("fixed_obligation_windows")
+        add(section, "confirmed payment cash coverage", windows,
+            evidence=provenance, state="RESEARCH_ONLY" if windows else "BLOCKED",
+            basis="原CT付款窗口；未宣告或條件式付款與已確認付款分列")
+        add("結論", "company health contradictions" if asset == "ASST" else "MSTR company health contradictions",
+            {"dimensions":{k:{f:v.get(f) for f in (
+            "direction","reason","interpretation_state","missing_evidence")} for k,v in health["dimensions"].items()},
+            "contradictions":health["capital_engine"]["contradictions"]},
+            evidence=provenance, basis="重用既有六維公司健康；沒有新健康分數或固定配置結論")
     result=dict(schema_version=SCHEMA, evidence_pack_hash=digest, market_cutoff_ms=cutoff,
         generated_at_ms=generated_at_ms, context_hash=content_hash(context), rows=rows,
         report_state="PARTIAL_WITH_BLOCKERS" if any(r["qualification"] in {"BLOCKED","STALE","NOT_RUN"} for r in rows) else "RESEARCH_PRESENTATION_READY",
@@ -565,7 +601,7 @@ def render_markdown(report):
         for row in selected:
             qualification=row["qualification"]+(":"+row["reason"] if row["reason"] else "")
             shown=display(row)
-            if row["metric"]=="company health contradictions" and row["value"]:
+            if row["metric"] in ("company health contradictions","MSTR company health contradictions") and row["value"]:
                 shown="；".join(f"{k}: {v.get('direction')} / {v.get('reason')}" for k,v in row["value"]["dimensions"].items())
                 shown+="；矛盾="+str(row["value"]["contradictions"])
             lines.append("| "+" | ".join(map(cell,(row["metric"],shown,row["unit"],qualification+"；"+row["basis"])))+" |")
@@ -595,15 +631,19 @@ def render_markdown(report):
     table(selected("ETF／現貨"))
     lines.append("## 5. 槓桿、Funding、強平及逐項解讀\n")
     table(selected("槓桿"))
-    lines.append("## 6. Strive 五項健康度\n")
+    lines.append("## 6. Strive 五項健康度與 Strategy／Strive 雙公司比較\n")
+    lines.append("### Strategy｜既有六維健康及經濟反證\n")
+    table(selected("Strategy 六維"))
     for section,title in (("Strive ①","資產覆蓋與價格壓力"),("Strive ②","現金、股息與已宣告付款"),
             ("Strive ③","每股BTC與稀釋mNAV"),("Strive ④","融資、成本、市場承接與資本轉換"),
             ("Strive ⑤","BTC市價與整體取得成本")):
         lines.append(f"### {section}｜{title}\n")
         table(selected(section))
+    lines.append("### Strive｜既有六維健康及經濟反證\n")
+    table(selected("ASST 六維"))
     lines.append("## 7. N.S. 市場與公司聯合裁決\n")
     lines.append("聯合裁決：NOT_RUN，須由 N.S. 根據證據形成；程式不捏造因果、方向、配置或交易建議。\n")
-    table([r for r in selected("結論") if r["metric"]=="company health contradictions"])
+    table([r for r in selected("結論") if r["metric"] in ("company health contradictions","MSTR company health contradictions")])
     lines.append("## 8. PRE／POST 驗證與失效條件\n")
     forecast=report.get("forecast",{})
     if forecast.get("record"):
