@@ -1561,6 +1561,122 @@ def _valuation_evidence(pack: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def capital_survival_interval(*, asset, peak_value_usd, peak_btc_quantity,
+                              max_usd_drawdown, max_btc_drawdown,
+                              cash_cap_usd, policy_cap_usd, issuer_cap_usd,
+                              obligation_cap_usd, scenarios, assumption_ref):
+    """T15-10 research-only intersection for a single cash-funded asset.
+
+    Each baseline includes the existing portfolio with the SAME external
+    withdrawals and liabilities as the proposed route. G is its net terminal
+    value per cash dollar deployed (including specified costs). All caps are
+    incremental amounts; the obligation cap is after protecting obligations,
+    not an additional subtraction. No inferred limits or scenario probabilities.
+    """
+    from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, localcontext
+
+    blocked = {"qualification": "RESEARCH_ONLY", "state": "BLOCKED",
+               "minimum_usd": None, "maximum_usd": None, "action_output": "NONE"}
+    def d(value):
+        n = _number(value)
+        if n is None or n < 0:
+            raise ValueError("NONNEGATIVE_FINITE_INPUT_REQUIRED")
+        return Decimal(str(value))
+
+    try:
+        if asset not in ("MSTR", "ASST", "STRC", "SATA", "SATS", "BTC"):
+            raise ValueError("SUPPORTED_SINGLE_ASSET_REQUIRED")
+        if not isinstance(assumption_ref, str) or not assumption_ref.strip():
+            raise ValueError("EXPLICIT_SCENARIO_ASSUMPTION_REF_REQUIRED")
+        with localcontext() as ctx:
+            ctx.prec = 50
+            vp, qp = d(peak_value_usd), d(peak_btc_quantity)
+            dv, dq = d(max_usd_drawdown), d(max_btc_drawdown)
+            if vp <= 0 or qp <= 0 or not (0 <= dv <= 1 and 0 <= dq <= 1):
+                raise ValueError("POSITIVE_PEAKS_AND_EXPLICIT_FRACTIONAL_DRAWDOWNS_REQUIRED")
+            caps = {"cash": d(cash_cap_usd), "policy": d(policy_cap_usd),
+                    "issuer": d(issuer_cap_usd), "obligations": d(obligation_cap_usd)}
+            lo, hi = Decimal(0), min(caps.values())
+            upper_binding = [name for name, val in caps.items() if val == hi]
+            lower_binding = []
+            rows = []
+            ids = set()
+            impossible = False
+            if not isinstance(scenarios, list) or not scenarios:
+                raise ValueError("NONEMPTY_SCENARIO_SET_REQUIRED")
+            for row in scenarios:
+                if not isinstance(row, dict):
+                    raise ValueError("SCENARIO_OBJECT_REQUIRED")
+                name = row.get("scenario_id")
+                if not isinstance(name, str) or not name.strip() or name in ids:
+                    raise ValueError("UNIQUE_SCENARIO_ID_REQUIRED")
+                ids.add(name)
+                baseline = d(row.get("baseline_value_usd"))
+                btc = d(row.get("terminal_btc_price_usd"))
+                growth = d(row.get("net_asset_value_factor"))
+                if btc <= 0:
+                    raise ValueError("POSITIVE_BTC_SCENARIO_PRICE_REQUIRED")
+                hurdle = max(vp*(1-dv), btc*qp*(1-dq))
+                delta = growth-1
+                bound = None
+                side = "NO_CHANGE"
+                if delta < 0:
+                    bound = (baseline-hurdle)/(-delta)
+                    side = "UPPER"
+                    if bound < hi:
+                        hi, upper_binding = bound, [name]
+                    elif bound == hi:
+                        upper_binding.append(name)
+                elif delta > 0:
+                    bound = (hurdle-baseline)/delta
+                    side = "LOWER"
+                    if bound > lo:
+                        lo, lower_binding = bound, [name]
+                    elif bound == lo:
+                        lower_binding.append(name)
+                elif baseline < hurdle:
+                    side = "UNREPAIRABLE_AT_G_EQUALS_ONE"
+                    impossible = True
+                rows.append({"scenario_id": name, "required_floor_usd": float(hurdle),
+                             "baseline_value_usd": float(baseline),
+                             "net_asset_value_factor": float(growth), "constraint": side,
+                             "bound_usd": float(bound) if bound is not None else None})
+            # Round in the conservative direction, then retest every original
+            # inequality at both cent endpoints. Never clip a negative upper
+            # bound to zero and mislabel the unchanged portfolio as feasible.
+            lo = lo.quantize(Decimal(".01"), rounding=ROUND_CEILING)
+            hi = hi.quantize(Decimal(".01"), rounding=ROUND_FLOOR)
+            feasible = not impossible and lo <= hi
+            if feasible:
+                for row in scenarios:
+                    baseline = d(row["baseline_value_usd"])
+                    btc = d(row["terminal_btc_price_usd"])
+                    delta = d(row["net_asset_value_factor"])-1
+                    hurdle = max(vp*(1-dv), btc*qp*(1-dq))
+                    if min(baseline+lo*delta, baseline+hi*delta) < hurdle:
+                        feasible = False
+                        break
+            result = {**blocked, "state": "FEASIBLE" if feasible else "INFEASIBLE",
+                "reason": "CONDITIONAL_INTERSECTION" if feasible else "NO_COMMON_NONNEGATIVE_CENT_INTERVAL",
+                "asset": asset, "assumption_ref": assumption_ref,
+                "minimum_usd": float(lo) if feasible else None,
+                "maximum_usd": float(hi) if feasible else None,
+                "zero_deployment_feasible": feasible and lo == 0,
+                "upper_binding": upper_binding, "lower_binding": lower_binding,
+                "scenario_constraints": rows,
+                "limits": "UNAPPROVED_RESEARCH_ASSUMPTIONS_NOT_EXECUTION_CAP",
+                "capital_decision_authority": "USER_ONLY",
+                "action_output": "NONE"}
+            # All result scalars must remain serializable finite numbers.
+            for value in (result["minimum_usd"], result["maximum_usd"],
+                          *(v for row in rows for v in (row["required_floor_usd"], row["bound_usd"]) if v is not None)):
+                if value is not None and not math.isfinite(value):
+                    raise ValueError("NONFINITE_SCENARIO_OUTPUT")
+            return result
+    except (ValueError, TypeError, OverflowError, InvalidOperation, ZeroDivisionError) as exc:
+        return {**blocked, "reason": str(exc)}
+
+
 def build_portfolio_allocation_context(
     *,
     pack: dict[str, Any],
@@ -1570,6 +1686,15 @@ def build_portfolio_allocation_context(
     if not isinstance(pack, dict):
         raise ValueError("pack must be an object")
     cfg = inputs if isinstance(inputs, dict) else {}
+    survival_input = cfg.get("capital_survival_scenario")
+    survival = None
+    if survival_input is not None:
+        # Optional research composition; absence is not an approved risk budget.
+        keys = ("asset", "peak_value_usd", "peak_btc_quantity", "max_usd_drawdown",
+                "max_btc_drawdown", "cash_cap_usd", "policy_cap_usd", "issuer_cap_usd",
+                "obligation_cap_usd", "scenarios", "assumption_ref")
+        supplied = survival_input if isinstance(survival_input, dict) else {}
+        survival = capital_survival_interval(**{key: supplied.get(key) for key in keys})
     health = build_common_equity_health(pack, cfg.get("residual_value_inputs"),
         btc_relative_scenarios=cfg.get("btc_relative_scenarios"))
     destination, blockers = _season_destination(pack, cfg.get("season_context"))
@@ -1590,6 +1715,7 @@ def build_portfolio_allocation_context(
                 "schema_version": SCHEMA_VERSION,
                 "state": "BLOCKED",
                 "blockers": blockers,
+                **({"capital_survival": survival} if survival is not None else {}),
                 "side_job": side_job,
                 "strategic_btc_context": strategic_btc,
                 "btc_acquisition_route_context": btc_route,
@@ -1618,6 +1744,7 @@ def build_portfolio_allocation_context(
     out = {
         "schema_version": SCHEMA_VERSION,
         "state": "READY_FOR_ANALYST",
+        **({"capital_survival": survival} if survival is not None else {}),
         "season_source": destination["season_source"],
         "season_posture": destination["season_posture"],
         "allocation_destination": destination["allocation_destination"],
@@ -1942,6 +2069,13 @@ def compact_portfolio_allocation_context_for_bridge(pack: dict[str, Any]) -> dic
                 "action_output",
             )
         }
+        if isinstance(context.get("capital_survival"), dict):
+            risk = context["capital_survival"]
+            result["portfolio_allocation_context"]["capital_survival"] = {
+                key: deepcopy(risk[key]) for key in ("qualification", "state", "reason",
+                    "asset", "assumption_ref", "minimum_usd", "maximum_usd",
+                    "zero_deployment_feasible", "upper_binding", "lower_binding",
+                    "limits", "action_output") if key in risk}
         result["portfolio_allocation_context"]["current_allocation"] = current_summary
         result["portfolio_allocation_context"]["side_job"] = side_job_summary
     return result
