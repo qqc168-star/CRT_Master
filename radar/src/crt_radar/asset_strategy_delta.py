@@ -176,6 +176,65 @@ def _tax_rate(inputs: dict[str, Any], asset: str, period: Any, at_ms: int) -> De
     return None
 
 
+def income_capital_competition(*, initial_usd, terminal_btc_price_usd, initial_btc_price_usd,
+                               withdrawal_usd, routes, assumption_ref):
+    """C11 conditional equal-capital comparison, including full route costs.
+
+    Route terminal principal is gross realizable USD at the comparison
+    horizon; distribution cash is separate and counted once, with explicit
+    withholding assumptions. All routes reserve the SAME withdrawal before
+    any reinvestment. No forecast cash is qualified for actual spending.
+    This is a terminal comparison, not a dated payment-sufficiency test.
+    """
+    blocked = {"qualification": "BLOCKED", "routes": {}, "action_output": "NONE"}
+    try:
+        if not isinstance(assumption_ref, str) or not assumption_ref.strip():
+            raise ValueError("SCENARIO_REFERENCE_REQUIRED")
+        initial, p0, p1, withdrawal = map(_amount, (initial_usd, initial_btc_price_usd,
+                                                 terminal_btc_price_usd, withdrawal_usd))
+        if min(initial, p0, p1) <= 0:
+            raise ValueError("POSITIVE_CAPITAL_AND_BTC_PRICES_REQUIRED")
+        if not isinstance(routes, list) or not routes:
+            raise ValueError("ROUTES_REQUIRED")
+        results = {}
+        for row in routes:
+            if not isinstance(row, dict):
+                raise ValueError("ROUTE_OBJECT_REQUIRED")
+            name = row.get("route_id")
+            if not isinstance(name, str) or not name.strip() or name in results:
+                raise ValueError("UNIQUE_ROUTE_ID_REQUIRED")
+            principal, gross, tax, fees, cash = map(_amount, (row.get("terminal_principal_usd"),
+                row.get("gross_distributions_usd"), row.get("withholding_fraction"),
+                row.get("total_route_fees_usd"), row.get("terminal_free_cash_usd")))
+            if tax > 1:
+                raise ValueError("WITHHOLDING_FRACTION_INVALID")
+            net = gross * (1-tax)
+            value = principal + cash + net - fees
+            if value < 0:
+                raise ValueError("TERMINAL_NET_VALUE_NEGATIVE")
+            # Cash sufficiency at the terminal snapshot only. Prior dates,
+            # settlement and usable-cash qualification require real evidence.
+            cash_after_fees = max(Decimal(0), cash + net - fees)
+            forced = max(Decimal(0), withdrawal - cash_after_fees)
+            shortfall = max(Decimal(0), withdrawal - value)
+            results[name] = {"net_distributions_usd": _money(net),
+                "terminal_net_value_before_withdrawal_usd": _money(value),
+                "terminal_cash_shortfall_before_liquidation_usd": _money(forced),
+                "terminal_payment_shortfall_usd": _money(shortfall),
+                "terminal_cash_surplus_after_withdrawal_usd": _money(max(Decimal(0), cash_after_fees-withdrawal)),
+                "terminal_net_btc_equivalent": float(max(Decimal(0), value-withdrawal)/p1),
+                "relative_net_btc_index": float(max(Decimal(0), value-withdrawal)/p1/(initial/p0)),
+                "actual_spendable_cash_usd": None}
+        return {"qualification": "RESEARCH_ONLY", "assumption_ref": assumption_ref,
+                "routes": results, "initial_usd": _money(initial), "withdrawal_usd": _money(withdrawal),
+                "baseline": "SAME_INITIAL_CAPITAL_AND_EXTERNAL_WITHDRAWAL",
+                "limitations": ["TERMINAL_ONLY_NOT_DATED_PAYMENT_PROOF",
+                    "ROUTE_COSTS_AND_PRICES_ARE_ASSUMPTIONS", "NO_FORECAST_CASH_SPENDING_AUTHORITY"],
+                "action_output": "NONE"}
+    except (ValueError, TypeError, KeyError, InvalidOperation, OverflowError, ZeroDivisionError) as exc:
+        return {**blocked, "reason": str(exc)}
+
+
 def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake: Any = None,
                                inputs: Any = None, at_ms: int = 0) -> dict[str, Any]:
     """Extend the existing income engine; independent of BTC research or trades.
@@ -381,6 +440,13 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
               "goal_covered": None, "reason": "SOURCE_QUALIFIED_FACTS_WITH_SEPARATE_ESTIMATES",
               "legacy_policy_state": "HISTORICAL_USER_PROFILE_INPUTS_EXCLUDED",
               "action_output": "NONE", "capital_decision_authority": "USER_ONLY", "machine_execution": "FORBIDDEN"}
+    scenario = inputs.get("income_capital_scenario")
+    if scenario is not None:
+        keys = ("initial_usd", "terminal_btc_price_usd", "initial_btc_price_usd",
+                "withdrawal_usd", "routes", "assumption_ref")
+        supplied = scenario if isinstance(scenario, dict) else {}
+        result["income_capital_competition"] = income_capital_competition(
+            **{key: supplied.get(key) for key in keys})
     result["summary_hash"] = _hash(result)
     return result
 
