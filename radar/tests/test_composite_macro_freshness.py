@@ -14,6 +14,14 @@ MS = int(NOW.timestamp()*1000)
 REGISTRY = SourceRegistry.load(default_registry_path())
 
 
+def monthly_history(series, count, last_day, initial=100.0, missing=None):
+    last = last_day.year * 12 + last_day.month - 1
+    months = [divmod(i, 12) for i in range(last-count+1, last+1)]
+    days = [f"{year:04d}-{month+1:02d}-01" for year,month in months]
+    return "observation_date,"+series+"\n"+"\n".join(
+        f"{day},{'.' if day == missing else initial+i/100}" for i,day in enumerate(days))
+
+
 def csv_history(series, count, last_day, initial=100.0):
     days = [(last_day-timedelta(days=count-1-i)).date().isoformat() for i in range(count)]
     return "observation_date,"+series+"\n"+"\n".join(
@@ -25,15 +33,36 @@ class CompositeMacroFreshnessTests(unittest.TestCase):
         _assert_parsed_fresh(parsed, spec=REGISTRY.by_input_family(family), now_ms=MS)
 
     def test_recent_effr_cannot_refresh_old_core_pce(self):
-        payload = dict(core_cpi=csv_history("CPILFESL", 13, NOW),
-            unemployment=csv_history("UNRATE", 15, NOW, 4),
+        payload = dict(core_cpi=monthly_history("CPILFESL", 13, NOW),
+            unemployment=monthly_history("UNRATE", 15, NOW, 4),
             effr=csv_history("EFFR", 2, NOW, 4),
-            core_pce=csv_history("PCEPILFE", 13, NOW-timedelta(days=90)))
+            core_pce=monthly_history("PCEPILFE", 13, NOW-timedelta(days=90)))
         result = parse_macro_context(payload)
         with self.assertRaisesRegex(StaleData, "PCEPILFE"):
             self.check("MACRO_CONTEXT",result)
-        payload["core_pce"] = csv_history("PCEPILFE", 13, NOW-timedelta(days=25))
+        payload["core_pce"] = monthly_history("PCEPILFE", 13, NOW)
         self.check("MACRO_CONTEXT",parse_macro_context(payload))
+
+    def test_missing_calendar_month_cannot_shift_macro_windows(self):
+        # FRED official tables /data/CPILFESL and /data/UNRATE show missing
+        # October 2025. Values here are synthetic; the missing period is real.
+        last = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        payload = dict(core_cpi=monthly_history("CPILFESL", 14, last, missing="2025-10-01"),
+            unemployment=monthly_history("UNRATE", 16, last, 4),
+            effr=csv_history("EFFR", 2, NOW, 4),
+            core_pce=monthly_history("PCEPILFE", 13, last))
+        with self.assertRaisesRegex(ContractViolation, "CPILFESL: required calendar month 2025-10 missing"):
+            parse_macro_context(payload)
+        payload["core_cpi"] = monthly_history("CPILFESL", 14, last)
+        payload["unemployment"] = monthly_history("UNRATE", 16, last, 4, missing="2025-10-01")
+        with self.assertRaisesRegex(ContractViolation, "UNRATE: required calendar month 2025-10 missing"):
+            parse_macro_context(payload)
+        payload["unemployment"] = monthly_history("UNRATE", 16, last, 4)
+        payload["core_pce"] = monthly_history("PCEPILFE", 14, last, missing="2025-10-01")
+        with self.assertRaisesRegex(ContractViolation, "PCEPILFE: required calendar month 2025-10 missing"):
+            parse_macro_context(payload)
+        payload["core_pce"] = monthly_history("PCEPILFE", 13, last)
+        self.assertIn("core_inflation_acceleration", parse_macro_context(payload))
 
     def test_recent_nominal_yield_cannot_refresh_old_real_yield(self):
         payload = dict(broad_usd=csv_history("DTWEXBGS", 21, NOW),
