@@ -92,7 +92,7 @@ def _public_proof(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _official_terms(wakes: list[Any], *, at_ms: int) -> dict[str, list[dict[str, Any]]]:
-    terms = {asset: [] for asset in _ISSUERS}
+    terms = {asset: [] for asset in (*_ISSUERS, "SATS")}
     seen = set()
     for wake in wakes:
         if wake is None:
@@ -107,6 +107,39 @@ def _official_terms(wakes: list[Any], *, at_ms: int) -> dict[str, list[dict[str,
             for fact in event.get("normalized_facts", []):
                 if not isinstance(fact, dict):
                     continue
+                # Reuse the existing SATS offering adapter. A priced/settled
+                # offering is historical terms evidence, NOT an effective rate,
+                # actual cash entitlement or proof of unchanged terms today.
+                ref = fact.get("source_ref") or {}
+                value = fact.get("value")
+                if (event["issuer_id"] == "STRIVE_INC"
+                        and fact.get("issuer_id") == "CIK-0001920406"
+                        and fact.get("security_id") == "SATS"
+                        and fact.get("fact_type") == "SATS_OFFERING_TERMS"
+                        and fact.get("quality_state") == "VALID_REPORTED"
+                        and isinstance(ref, dict) and isinstance(value, dict)
+                        and value.get("issuer_id") == "CIK-0001920406"
+                        and value.get("security_id") == "SATS"
+                        and value.get("offering_stage") in {"PRICED", "SETTLED"}
+                        and ref.get("source_id") == "STRIVE_OFFICIAL_CAPITAL_DISCLOSURE"
+                        and ref.get("evidence_hash") == event.get("document_evidence_hash")
+                        and type(ref.get("source_as_of_ms")) is int
+                        and 0 < ref["source_as_of_ms"] <= at_ms
+                        and type(value.get("retrieval_time")) is int
+                        and ref["source_as_of_ms"] <= value["retrieval_time"] <= at_ms):
+                    key = ("SATS", ref.get("document_id"), ref.get("evidence_hash"))
+                    if key not in seen:
+                        seen.add(key)
+                        try:
+                            rate = _amount(value["annual_dividend_rate_pct"])
+                            stated = _amount(value["stated_amount_usd"])
+                            if 0 < rate <= 100 and stated > 0:
+                                terms["SATS"].append({"reported_offering_only": True,
+                                    "annual_rate": float(rate/100), "stated_amount_usd": float(stated),
+                                    "offering_stage": value["offering_stage"],
+                                    "source_ref": deepcopy(ref), "announcement_at_ms": ref["source_as_of_ms"]})
+                        except (ValueError, KeyError, TypeError, OverflowError):
+                            pass
                 for asset, (event_issuer, issuer, security, source) in _ISSUERS.items():
                     ref = fact.get("source_ref") or {}
                     metadata = fact.get("distribution_terms") or {}
@@ -172,7 +205,16 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                    and all(isinstance(v, str) and v in _FORECAST_INVALIDATION for v in forecast["invalidation"])
                    and period["start_ms"] <= at_ms < period["end_ms"])
     assets = {}
-    for asset in _ISSUERS:
+    # SATS is included when the broker actually holds it or this run has
+    # offering/ledger evidence. Preserve the historical dual-only shape when
+    # neither is present; do not invent a SATS allocation mandate.
+    has_sats = bool(terms["SATS"] or
+        (observation and any(r["asset"] == "SATS" and r["quantity"] != 0 for r in observation["holdings"]))
+        or (statement_ok and any(isinstance(r, dict) and r.get("asset") == "SATS"
+                    for r in statement["transactions"] + (statement.get("entitlements")
+                        if isinstance(statement.get("entitlements"), list) else []))))
+    active_assets = (*_ISSUERS, "SATS") if has_sats else tuple(_ISSUERS)
+    for asset in active_assets:
         quantity = None if observation is None else next((r["quantity"] for r in observation["holdings"] if r["asset"] == asset), 0.0)
         if quantity is not None and quantity < 0:
             quantity = None
@@ -188,6 +230,16 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                "credited": {**_component("BROKER_DIVIDEND_LEDGER_UNQUALIFIED"), "available_cash_usd": None},
                "receivable": _component("EX_DATE_ENTITLEMENT_UNQUALIFIED"),
                "future_undeclared": _component("FORECAST_INPUTS_UNQUALIFIED")}
+        if asset == "SATS":
+            reported = terms[asset]
+            latest = [t for t in reported if t["announcement_at_ms"] == max(
+                (x["announcement_at_ms"] for x in reported), default=0)]
+            row["reported_offering_terms"] = (
+                {**latest[0], "qualification": "RESEARCH_ONLY",
+                 "annual_gross_per_share_usd": _money(_amount(latest[0]["stated_amount_usd"]) * _amount(latest[0]["annual_rate"]))}
+                if latest and len({(t["annual_rate"], t["stated_amount_usd"]) for t in latest}) == 1
+                else {"qualification": "BLOCKED", "reason": "SATS_OFFERING_TERMS_MISSING_OR_CONFLICTING"})
+            row["allocation_authority"] = "NOT_APPROVED"
         tax_rate = _tax_rate(inputs, asset, period, at_ms)
         declared_future = Decimal(0)
         if statement_ok:
@@ -291,7 +343,7 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
         total = {}
         for basis in ("gross_usd", "net_usd") + (("available_cash_usd",) if component == "credited" else ()):
             known = [r[component].get(basis) for r in assets.values() if r[component].get(basis) is not None]
-            total[basis] = _money(sum((_amount(v) for v in known), Decimal(0))) if len(known) == 2 else None
+            total[basis] = _money(sum((_amount(v) for v in known), Decimal(0))) if len(known) == len(assets) else None
             total[f"known_subtotal_{basis}"] = _money(sum((_amount(v) for v in known), Decimal(0))) if known else None
         total["missing_assets"] = [a for a, r in assets.items() if r[component].get("gross_usd") is None]
         total["state"] = "BLOCKED" if total["missing_assets"] else "ESTIMATE" if component == "future_undeclared" else "AVAILABLE"
@@ -323,6 +375,8 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
             goal_result["reason"] = "INCOME_GOAL_INVALID"
     result = {"schema_version": INCOME_SCHEMA, "state": "AVAILABLE" if all(r["state"] != "BLOCKED" for r in totals.values()) else "PARTIAL",
               "as_of_ms": at_ms, "period": period, "assets": assets, "totals": totals, "income_goal": goal_result,
+              **({"income_asset_scope": list(active_assets),
+                  "sats_terms_scope": "OFFERING_TERMS_NOT_CURRENT_ENTITLEMENT"} if has_sats else {}),
               "six_month_target_usd": goal_result["target_usd"], "six_month_cash_usd": None, "coverage_ratio": goal_result["coverage_ratio"],
               "goal_covered": None, "reason": "SOURCE_QUALIFIED_FACTS_WITH_SEPARATE_ESTIMATES",
               "legacy_policy_state": "HISTORICAL_USER_PROFILE_INPUTS_EXCLUDED",
@@ -456,6 +510,11 @@ def build_asset_strategy_delta(
         "capital_decision_authority": "USER_ONLY",
         "analyst_judgment_required": True,
     }
+
+    if "SATS" in income["assets"]:
+        result["assets"]["SATS"] = {"role": "INCOME_RESEARCH_CANDIDATE",
+            "strategy_delta": "REVIEW_EXISTING_EXPOSURE_NO_APPROVED_TARGET",
+            "decision_support": "RESEARCH_ONLY", "quantitative": income["assets"]["SATS"]}
 
     if qualified_equity_prices is not None:
         # Sourced price facts supplement review; they grant no role, budget or
