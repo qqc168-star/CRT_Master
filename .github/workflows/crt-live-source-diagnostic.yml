@@ -106,7 +106,7 @@ jobs:
             radar/diagnostic/etf-original.json
           if-no-files-found: error
           retention-days: 3
-  fred-transport-isolation:
+  official-source-alternative-probe:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     defaults:
@@ -117,82 +117,58 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Compare existing official CSV with bounded query (diagnostic only)
+      - name: Probe official upstream publication routes without changing registry
         run: |
-          mkdir -p diagnostic/fred
+          mkdir -p diagnostic/official
           python - <<'PY'
-          import csv, hashlib, io, json, time
+          import hashlib, json, re, time
           from concurrent.futures import ThreadPoolExecutor
-          from datetime import datetime, timedelta, timezone
           from pathlib import Path
-          from urllib.parse import urlencode
           from urllib.request import Request, urlopen
-          root = Path("diagnostic/fred")
-          registry = json.loads(Path("CONFIG/SOURCE_REGISTRY_V1.2.json").read_text())
-          # These three are the first failing members in the real #191 receipt.
-          targets = {"CPILFESL": "core_cpi", "DTWEXBGS": "broad_usd", "BAMLH0A0HYM2": "high_yield_oas"}
-          now = datetime.now(timezone.utc).date()
-          start = (now - timedelta(days=730)).isoformat()
-          end = now.isoformat()
-          def run_one(item):
-              series, key = item
-              matches = [s["endpoints"][key] for s in registry["sources"] if key in s.get("endpoints", {})]
-              if len(matches) != 1 or matches[0] != "https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + series:
-                  raise ValueError("registry endpoint mismatch")
-              endpoint = matches[0]
-              results = []
-              samples = {}
-              for name, url in [("existing", endpoint), ("bounded", endpoint + "&" + urlencode({"cosd": start, "coed": end}))]:
-                  t = time.monotonic()
-                  row = {"series": series, "mode": name, "url": url, "state": "BLOCKED"}
-                  try:
-                      with urlopen(Request(url, headers={"User-Agent": "CRT-Research-Diagnostic/1.0", "Accept": "text/csv"}), timeout=15) as response:
-                          raw = response.read()
-                          row["http_status"] = response.status
-                          row["final_url"] = response.geturl()
-                      row["retrieved_at_ms"] = int(time.time()*1000)
-                      row["sha256"] = hashlib.sha256(raw).hexdigest()
-                      row["bytes"] = len(raw)
-                      (root/(series+"-"+name+".csv")).write_bytes(raw)
-                      reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
-                      if reader.fieldnames is None or len(reader.fieldnames) != 2 or series not in reader.fieldnames:
-                          raise ValueError("unexpected CSV schema")
-                      dates = {}
-                      for record in reader:
-                          day = record[reader.fieldnames[0]]
-                          datetime.strptime(day, "%Y-%m-%d")
-                          if day in dates:
-                              raise ValueError("duplicate observation")
-                          dates[day] = record[series]
-                      if not dates:
-                          raise ValueError("empty CSV")
-                      if name == "bounded" and (min(dates) < start or max(dates) > end):
-                          raise ValueError("bounded query did not preserve requested interval")
-                      samples[name] = dates
-                      row.update(state="CAPTURED", rows=len(dates), first=min(dates), last=max(dates))
-                  except Exception as exc:
-                      row["error"] = type(exc).__name__ + ": " + str(exc)[:200]
-                      if hasattr(exc, "code"):
-                          row["http_status"] = exc.code
-                  row["elapsed_ms"] = round((time.monotonic()-t)*1000)
-                  results.append(row)
-              match = {"state": "NOT_VERIFIED"}
-              if len(samples)==2:
-                  expected = {d:v for d,v in samples["existing"].items() if start <= d <= end}
-                  match = {"state": "MATCH" if expected and expected == samples["bounded"] else "MISMATCH",
-                           "expected_rows": len(expected), "bounded_rows": len(samples["bounded"])}
-              return {"series": series, "requests": results, "comparison": match}
+          from datetime import datetime, timezone
+          root = Path("diagnostic/official")
+          # Public research probes, not replacements for locked Source Gate inputs.
+          targets = {
+              "FRED_CPI_TABLE": "https://fred.stlouisfed.org/data/CPILFESL",
+              "FED_H10_BROAD": "https://www.federalreserve.gov/releases/h10/summary/jrxwtfb_nb.htm",
+              "FED_H15_RATES": "https://www.federalreserve.gov/releases/h15/current/",
+              "BLS_CPI_MISSING_NOTICE": "https://www.bls.gov/cpi/additional-resources/2025-federal-government-shutdown-impact-cpi-faq.htm",
+              "BLS_CPS_MISSING_NOTICE": "https://www.bls.gov/cps/methods/2025-federal-government-shutdown-impact-cps.htm",
+          }
+          def probe(item):
+              key,url = item
+              started=time.monotonic()
+              row={"route":key,"url":url,"state":"BLOCKED"}
+              try:
+                  with urlopen(Request(url,headers={"User-Agent":"CRT-Research-Diagnostic/1.0","Accept":"text/html"}),timeout=20) as response:
+                      raw=response.read(5_000_001)
+                      row.update(http_status=response.status,final_url=response.geturl())
+                  row.update(retrieved_at_ms=int(time.time()*1000),bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+                  if not raw or len(raw)>5_000_000:
+                      raise ValueError("empty or oversized response")
+                  body=raw.decode("utf-8",errors="replace")
+                  # These markers check route identity only, not series qualification or freshness.
+                  expected={"FRED_CPI_TABLE":"CPILFESL","FED_H10_BROAD":"Nominal Broad Dollar Index",
+                            "FED_H15_RATES":"Selected Interest Rates","BLS_CPI_MISSING_NOTICE":"October 2025",
+                            "BLS_CPS_MISSING_NOTICE":"October 2025"}[key]
+                  if expected.lower() not in body.lower():
+                      raise ValueError("expected publication marker absent")
+                  (root/(key+".html")).write_bytes(raw)
+                  row.update(state="PUBLICATION_CAPTURED_NOT_QUALIFIED",marker=expected)
+              except Exception as exc:
+                  row["error"]=type(exc).__name__+": "+str(exc)[:200]
+              row["elapsed_ms"]=round((time.monotonic()-started)*1000)
+              return row
           with ThreadPoolExecutor(max_workers=3) as pool:
-              results = list(pool.map(run_one, targets.items()))
-          result = {"qualification": "DIAGNOSTIC_ONLY", "formal_authority": "NONE",
-                    "source_change": "NONE", "results": results}
-          (root/"index.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-          print(json.dumps(result, ensure_ascii=False))
+              rows=list(pool.map(probe,targets.items()))
+          result={"qualification":"DIAGNOSTIC_ONLY","source_change":"NONE","formal_authority":"NONE","routes":rows}
+          (root/"index.json").write_text(json.dumps(result,ensure_ascii=False),encoding="utf-8")
+          print(json.dumps(result,ensure_ascii=False))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: crt-fred-transport-isolation
-          path: radar/diagnostic/fred/
+          name: crt-official-source-alternative-probe
+          path: radar/diagnostic/official/
           if-no-files-found: error
           retention-days: 3
