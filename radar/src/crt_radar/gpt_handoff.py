@@ -1762,6 +1762,9 @@ def _bound_bridge_detail(payload: dict[str, Any], pack: dict[str, Any]) -> None:
                 ("value", "quality_state", "as_of_ms") if key in row}
     diagnostic = market.get("transition_diagnostic")
     if isinstance(diagnostic, dict):
+        mechanism = diagnostic.get("mechanism_findings", {})
+        if isinstance(mechanism, dict) and isinstance(mechanism.get("spot_sell_flow_price_response"), dict):
+            diagnostic["spot_sell_flow_price_response"] = deepcopy(mechanism["spot_sell_flow_price_response"])
         for key in ("gpt_handoff", "wake", "mechanism_findings"):
             diagnostic.pop(key, None)
         diagnostic.get("data_health", {}).pop("provenance", None)
