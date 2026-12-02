@@ -290,13 +290,39 @@ def _last_values(rows: list[tuple[int, float]], count: int, field: str) -> list[
     return rows[-count:]
 
 
+def _last_monthly_values(rows: list[tuple[int, float]], count: int, field: str) -> list[tuple[int, float]]:
+    """Require the calendar window used by the existing formula.
+
+    _fred_history drops missing observations; counting valid rows must not
+    silently move a 12-month or 3-month anchor. This check is not a release clock.
+    """
+    last = datetime.fromtimestamp(rows[-1][0] / 1000, tz=timezone.utc)
+    end = last.year * 12 + last.month - 1
+    start = end - count + 1
+    by_month: dict[int, tuple[int, float]] = {}
+    for row in rows:
+        date = datetime.fromtimestamp(row[0] / 1000, tz=timezone.utc)
+        month = date.year * 12 + date.month - 1
+        if month < start:
+            continue
+        if (date.day != 1 or date.hour or date.minute or date.second
+                or date.microsecond or month in by_month):
+            raise ContractViolation(f"{field}: invalid or duplicate monthly period")
+        by_month[month] = row
+    for month in range(start, end + 1):
+        if month not in by_month:
+            year, zero_month = divmod(month, 12)
+            raise ContractViolation(f"{field}: required calendar month {year:04d}-{zero_month+1:02d} missing")
+    return [by_month[month] for month in range(start, end + 1)]
+
+
 def parse_macro_context(payload: Any) -> dict[str, Any]:
     row = _require_mapping(payload, "macro context payload")
-    cpi = _last_values(_fred_history(row.get("core_cpi"), "CPILFESL"), 13, "CPILFESL")
-    unemployment = _last_values(_fred_history(row.get("unemployment"), "UNRATE"), 15, "UNRATE")
+    cpi = _last_monthly_values(_fred_history(row.get("core_cpi"), "CPILFESL"), 13, "CPILFESL")
+    unemployment = _last_monthly_values(_fred_history(row.get("unemployment"), "UNRATE"), 15, "UNRATE")
     effr_history = _fred_history(row.get("effr"), "EFFR")
     effr = effr_history[-1]
-    core_pce = _last_values(_fred_history(row.get("core_pce"), "PCEPILFE"), 13, "PCEPILFE")
+    core_pce = _last_monthly_values(_fred_history(row.get("core_pce"), "PCEPILFE"), 13, "PCEPILFE")
 
     cpi_values = [value for _, value in cpi]
     core_inflation_acceleration = (
