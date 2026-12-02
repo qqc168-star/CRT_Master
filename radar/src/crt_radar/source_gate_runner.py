@@ -321,6 +321,8 @@ def parse_macro_context(payload: Any) -> dict[str, Any]:
         "effective_fed_funds_rate_pct": effr[1],
         "effective_fed_funds_change_bp": 100.0 * (effr[1] - effr_history[-2][1])
             if len(effr_history) >= 2 else None,
+        "component_observed_at_ms": {"CPILFESL": cpi[-1][0], "UNRATE": unemployment[-1][0],
+            "EFFR": effr[0], "PCEPILFE": core_pce[-1][0]},
         "fed_funds_observed_at_ms": effr[0],
         "fed_funds_previous_at_ms": effr_history[-2][0] if len(effr_history) >= 2 else None,
         "core_inflation_acceleration": core_inflation_acceleration,
@@ -391,6 +393,7 @@ def parse_credit_liquidity_context(payload: Any) -> dict[str, Any]:
         "spot_btc_etp_flow_20d_pct_aum": None,
         "spot_btc_etp_flow_state": "COLLECTING_OFFICIAL_ISSUER_HISTORY",
         "stablecoin_universe": ["1:USDT", "2:USDC"],
+        "component_observed_at_ms": {"USDT_USDC_MATCHED": latest_ms, "BAMLH0A0HYM2": high_yield[-1][0]},
     }
 
 
@@ -746,6 +749,36 @@ def _assert_fresh(as_of_ms: int, *, now_ms: int, max_age_seconds: int) -> None:
         raise StaleData("source exceeds freshness policy")
 
 
+def _assert_parsed_fresh(parsed: dict[str, Any], *, spec: SourceSpec, now_ms: int) -> None:
+    """Apply the existing family freshness policy to every required component.
+
+    A new rates observation cannot refresh an older inflation or credit series.
+    Retain the original family cutoff semantics, scores and configured limits.
+    This does not establish exact release times or permit partial formal input.
+    """
+    _assert_fresh(parsed["as_of_ms"], now_ms=now_ms, max_age_seconds=spec.max_age_seconds)
+    fields = {
+        "FRED_MACRO_CONTEXT_V1": ("component_observed_at_ms", {"CPILFESL", "UNRATE", "EFFR", "PCEPILFE"}),
+        "FRED_RATES_CONTEXT_V1": ("level_observed_at_ms", {"broad_usd_index", "real_10y_yield_pct", "nominal_2y_yield_pct"}),
+        "CRT_CREDIT_LIQUIDITY_CONTEXT_V1": ("component_observed_at_ms", {"USDT_USDC_MATCHED", "BAMLH0A0HYM2"}),
+    }
+    if spec.parser_id not in fields:
+        return
+    key, required = fields[spec.parser_id]
+    clocks = parsed.get(key)
+    if not isinstance(clocks, dict) or set(clocks) != required:
+        raise ContractViolation("composite source component clocks missing")
+    for component, observed in clocks.items():
+        if type(observed) is not int or observed <= 0:
+            raise ContractViolation(component + ": invalid component observation clock")
+        try:
+            _assert_fresh(observed, now_ms=now_ms, max_age_seconds=spec.max_age_seconds)
+        except StaleData as exc:
+            raise StaleData(component + ": " + str(exc)) from exc
+        except ContractViolation as exc:
+            raise ContractViolation(component + ": " + str(exc)) from exc
+
+
 def _payload_hash(payload: Any) -> str | None:
     if payload is None:
         return None
@@ -952,7 +985,7 @@ def run_source_gate(
                     if spec.parser_id == "BINANCE_PRICE_STRUCTURE_PROXY_V1"
                     else parser(fetched.payload)
                 )
-                _assert_fresh(parsed_value["as_of_ms"], now_ms=evaluation_ms, max_age_seconds=spec.max_age_seconds)
+                _assert_parsed_fresh(parsed_value, spec=spec, now_ms=evaluation_ms)
                 quality_state = "VALID_FRESH"
                 parsed[family] = parsed_value
                 # Only unpinned live retrieval owns a real validation clock.
