@@ -20,13 +20,14 @@ from .btc_transition_replay_evidence import (
     _visible_completed_weekly_bars, build_long_horizon_50wma_context,
     build_long_horizon_200wma_context,
 )
+from .company_health import DIMENSIONS
 from .diluted_equity_mnav import (
     COMPONENTS, FORMULA, FORMULA_VERSION, SEMANTIC_REF, build_diluted_equity_mnav,
 )
 from .treasury_company_ct import (
     ISSUERS, _same_valuation_basis, validate_pit_replay, compact_treasury_valuation_context,
 )
-from .portfolio_allocation_context import build_common_equity_health
+from .portfolio_allocation_context import HEALTH_SCHEMA_VERSION, build_common_equity_health
 
 SCHEMA = "CRT_DAILY_QUANTITATIVE_REPORT_V0.1"
 SECTIONS = ("BTC 市場", "週線／鏈上", "宏觀", "ETF／現貨", "槓桿",
@@ -75,6 +76,33 @@ def _fact(pack, kind, section=None):
     if len(rows) > 1:
         raise ValueError("REPORT_DUPLICATE_ASSET_FACT")
     return rows[0].get("evidence", {}) if rows else {}
+
+
+def _report_company_health(pack):
+    if "common_equity_health" not in pack:
+        return build_common_equity_health(pack)["assets"]["ASST"]["company_health"]
+
+    # Reuse the sealed producer's comparison, including qualified residual inputs.
+    try:
+        common = pack["common_equity_health"]
+        row = common["assets"]["ASST"]
+        health = row["company_health"]
+        material = {key: value for key, value in health.items() if key != "context_hash"}
+        valid = (
+            common["schema_version"] == row["schema_version"] == HEALTH_SCHEMA_VERSION
+            and row["asset_id"] == "ASST"
+            and health["as_of_ms"] == pack["generated_at_ms"]
+            and isinstance(health["dimensions"], dict)
+            and set(health["dimensions"]) == set(DIMENSIONS)
+            and isinstance(health["capital_engine"]["contradictions"], list)
+            and isinstance(health["provenance"], dict)
+            and content_hash(material) == health["context_hash"]
+        )
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("REPORT_COMPANY_HEALTH_CONTEXT_INVALID") from exc
+    if not valid:
+        raise ValueError("REPORT_COMPANY_HEALTH_CONTEXT_INVALID")
+    return health
 
 
 def _reference_date(at, days=0):
@@ -478,7 +506,7 @@ def build_report(pack, *, context=None, forecast=None, original_pre=None, genera
         state=narrative["state"], reason=narrative.get("reason"), basis="原文、錨、反證、改判與到期保持凍結；不產生新預測")
     add("結論", "market direction / invalidation / capital posture", summary or None,
         state=narrative["state"], reason=narrative.get("reason"), basis="分析者原判斷；無機器交易資格")
-    health=build_common_equity_health(pack)["assets"]["ASST"]["company_health"]
+    health = _report_company_health(pack)
     add("結論", "company health contradictions", {"dimensions":{k:{f:v.get(f) for f in (
         "direction","reason","interpretation_state","missing_evidence")} for k,v in health["dimensions"].items()},
         "contradictions":health["capital_engine"]["contradictions"]},
