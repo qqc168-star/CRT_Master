@@ -940,6 +940,39 @@ def build_preferred_funding_attribution(*, events: Any, issuer_id: str, as_of_ms
             row["deployment_attribution_state"] = "SOURCE_BOUND_RECONCILED" if reconciled else "BLOCKED"
             if not reconciled:
                 _block(out, key + ".deployment", "ROUND_NET_USES_CLAIMS_AND_ATTRIBUTION_REQUIRED")
+            # V1.44: compare equal net funding against no issuance, assuming
+            # unchanged nominal claims and annual distributions, zero cash
+            # yield and no subsequent financing. Do not infer a pure round
+            # from a refinancing, mixed deployment, or unproved share scope.
+            annual = row["calculation_inputs"].get("annual_preferred_distributions_usd")
+            comp = row["components"]
+            if (row["realized_accounting_state"] == "AVAILABLE" and reconciled
+                    and values["new_claims_usd"] > 0
+                    and all(values[k] == 0 for k in ("extinguished_claims_usd",
+                        "old_claim_retirement_cash_usd", "other_asset_deployment_usd"))
+                    and comp["SHARE_DENOMINATOR"] == 0 and "SHARE_DENOMINATOR" in row["component_evidence"]
+                    and _number(annual) and annual >= 0 and comp["CARRY"] == annual
+                    and "CARRY" in row["component_evidence"]
+                    and "CLAIM_ACTION" in row["component_evidence"]
+                    and comp["CLAIM_ACTION"] == values["new_claims_usd"]):
+                claims, cash = values["new_claims_usd"], values["undeployed_cash_usd"]
+                def route(held):
+                    invested = proceeds - held
+                    return {"cash_held_usd": held,
+                            "btc_deployment_usd": invested,
+                            "immediate_flat_btc_residual_delta_usd": proceeds-claims,
+                            "one_year_flat_btc_residual_delta_usd": proceeds-claims-annual,
+                            "one_year_btc_break_even_factor": (claims+annual-held)/invested
+                                if invested > 0 else None}
+                candidates = {"ALL_BTC": route(0), "REPORTED_CASH_BTC_MIX": route(cash),
+                              "ALL_CASH": route(proceeds)}
+                if all(v is None or _number(v) for entry in candidates.values() for v in entry.values()):
+                    row["economic_competition"] = {"qualification": "RESEARCH_ONLY",
+                        "baseline": "NO_ISSUANCE_SAME_SHARE_SCOPE",
+                        "net_proceeds_usd": proceeds, "new_nominal_claims_usd": claims,
+                        "annual_distributions_usd": annual, "horizon_years": 1,
+                        "routes": candidates, "action_output": "NONE",
+                        "limitation": "CONDITIONAL_NOMINAL_RESIDUAL_NOT_CAUSAL_RETURN_OR_SOLVENCY"}
         out["events"].append(row)
     return _finish(out, bool(out["events"]))
 
@@ -1232,7 +1265,7 @@ def compact_treasury_valuation_context(pack: dict) -> dict:
                 "claim_adjusted_reserve_delta_usd")} for e in funding["events"]]}
         for compact, event in zip(row["preferred_funding_attribution_summary"]["events"], funding["events"]):
             for field in ("funding_stage", "settlement_time", "realized_accounting_state", "conditional_terms",
-                          "deployment_attribution_state", "round_accounting", "component_evidence"):
+                          "deployment_attribution_state", "round_accounting", "component_evidence", "economic_competition"):
                 if field in event:
                     compact[field] = deepcopy(event[field])
         row.update(quality_state=context["state"], context_hash=digest,
