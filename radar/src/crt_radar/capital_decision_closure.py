@@ -352,17 +352,37 @@ def build_projection(payload, source, *, at_ms):
     return result
 
 
-def _privacy(value):
+# Exact public digest fields, not arbitrary identifiers or free text.
+# A SHA-256 can start with "bc1"; that is not a wallet address in a
+# typed lineage field. Format and all existing upstream bindings still apply.
+_PUBLIC_SHA256_FIELDS = frozenset({
+    "bridge_payload_hash", "evidence_lineage", "source_hash", "evidence_hash",
+    "observation_hash", "context_hash", "summary_hash", "raw_sha256",
+    "source_evidence_pack_hash", "source_notice_hash", "handoff_hash",
+    "semantic_wake_key", "source_market_context_hash",
+    "parent_evidence_pack_hash", "role_separation_contract_hash",
+})
+
+
+def _privacy(value, *, path=()):
     if isinstance(value, dict):
         for key, child in value.items():
             require(not re.search(r"credential|password|private_key|wallet|account_number|order_id|contact|local_path", key, re.I),
                     "PRIVATE_FIELD_FORBIDDEN")
-            _privacy(child)
+            _privacy(child, path=path + (key,))
     elif isinstance(value, list):
         for child in value:
-            _privacy(child)
+            _privacy(child, path=path + ("[]",))
     elif isinstance(value, str):
-        require(not SENSITIVE.search(value), "PRIVATE_TEXT_FORBIDDEN")
+        match = SENSITIVE.search(value)
+        if match is not None:
+            field = path[-1] if path else None
+            public_digest = (field in _PUBLIC_SHA256_FIELDS or path == ("event", "event_id"))
+            # Narrow exception: only the exact lower-case SHA-256 form and
+            # only the bc1 collision, never an embedded secret or free text.
+            require(public_digest and value.startswith("bc1")
+                    and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
+                    "PRIVATE_TEXT_FORBIDDEN")
 
 
 def _object(properties):
