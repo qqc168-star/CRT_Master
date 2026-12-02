@@ -16,6 +16,7 @@ from test_first_evidence_slice import gate
 from test_treasury_valuation_context import metadata, observation, NOW, DAY_MS
 from test_treasury_company_ct import kwargs as ct_kwargs
 from test_btc_etf_intake import TICKERS, envelope
+from test_portfolio_allocation_context import residual_inputs
 
 
 def seal(p):
@@ -41,7 +42,71 @@ def metric(report, name):
     return next(r for r in report["rows"] if r["metric"]==name)
 
 
+def strive_health_pack():
+    from test_treasury_company_ct import T1, T2, asset, burden
+
+    issuer = "CIK-0001920406"
+    data = ct_kwargs()
+    data.update(
+        issuer_id=issuer,
+        asset_history=[{**asset(at, btc, shares), "issuer_id": issuer}
+                       for at, btc, shares in ((T1, 100, 100), (T2, 120, 110))],
+        funding_instruments=[],
+        price_financing_state=None,
+        coverage={},
+    )
+    for label, at in (("burden_previous", T1), ("burden_current", T2)):
+        data[label] = {**burden(at), "issuer_id": issuer, "usd_cash_usd": 500,
+                       "usd_cash_usable_for_carry": True, "cash_usability_basis_ref": "synthetic:unrestricted"}
+    with tempfile.TemporaryDirectory() as d:
+        return build_evidence_pack(
+            gate(0), observation_db=Path(d) / "pack.db", generated_at_ms=T2,
+            treasury_company_ct_inputs={"ASST": data},
+            portfolio_allocation_inputs={"residual_value_inputs": residual_inputs(asst_prices=(80_000, 60_000))},
+        )
+
+
 class DailyQuantitativeReportTests(unittest.TestCase):
+    def test_report_preserves_verified_residual_conflict_from_sealed_pack(self):
+        p = strive_health_pack()
+        at = p["generated_at_ms"]
+        health = p["common_equity_health"]["assets"]["ASST"]["company_health"]
+        upstream = health["dimensions"]["per_share_asset_engine"]
+        self.assertGreater(upstream["claims"]["btc_per_diluted_share"]["value"], 0)
+        self.assertEqual(upstream["claims"]["net_residual_value_per_share"]["value"], -14_545)
+
+        report = build_report(p, generated_at_ms=at)
+        projected = metric(report, "company health contradictions")["value"]
+        dimension = projected["dimensions"]["per_share_asset_engine"]
+        self.assertEqual(dimension["direction"], "BLOCKED")
+        self.assertEqual(dimension["interpretation_state"], "MIXED")
+        self.assertEqual(dimension["missing_evidence"], [])
+        self.assertEqual(projected["contradictions"], ["OPPOSING_HEALTH_DIMENSIONS"])
+        self.assertEqual(report["action_output"], "NONE")
+
+        legacy = deepcopy(p)
+        legacy.pop("common_equity_health")
+        legacy.pop("portfolio_allocation_context")
+        projected = metric(build_report(seal(legacy), generated_at_ms=at), "company health contradictions")["value"]
+        self.assertIn("net_residual_value_per_share", projected["dimensions"]["per_share_asset_engine"]["missing_evidence"])
+        self.assertEqual(projected["contradictions"], [])
+
+    def test_report_rejects_malformed_or_unsealed_company_health(self):
+        p = strive_health_pack()
+        for broken in (None, {"assets": {}}):
+            with self.subTest(broken=broken):
+                changed = deepcopy(p)
+                changed["common_equity_health"] = broken
+                with self.assertRaisesRegex(ValueError, "REPORT_COMPANY_HEALTH_CONTEXT_INVALID"):
+                    build_report(seal(changed), generated_at_ms=p["generated_at_ms"])
+
+        health = p["common_equity_health"]["assets"]["ASST"]["company_health"]
+        health["capital_engine"]["contradictions"] = []
+        with self.assertRaisesRegex(ValueError, "REPORT_EVIDENCE_PACK_HASH_INVALID"):
+            build_report(p, generated_at_ms=p["generated_at_ms"])
+        with self.assertRaisesRegex(ValueError, "REPORT_COMPANY_HEALTH_CONTEXT_INVALID"):
+            build_report(seal(p), generated_at_ms=p["generated_at_ms"])
+
     def test_existing_fred_levels_are_sealed_facts_without_dxy_or_nominal_10y_substitution(self):
         from crt_radar.source_registry import SourceRegistry
         from crt_radar.source_gate_runner import parse_macro_context, parse_rates_context, default_registry_path
