@@ -513,6 +513,16 @@ class EtfTradingSessionReportTests(unittest.TestCase):
             self.assertEqual(row["inputs"]["session_dates"],expected[label]["session_dates"])
             self.assertEqual(row["inputs"]["scope_ids"],expected[label]["scope_ids"])
             self.assertEqual(row["qualification"],"RESEARCH_ONLY")
+            comparison=row["inputs"]["comparison"]
+            self.assertEqual(comparison["coverage_state"],"COMPLETE")
+            self.assertFalse(set(comparison["current_session_dates"]) & set(comparison["previous_session_dates"]))
+            values={d["date"]:d["perEtfUsd"] for d in data["days"]}
+            prior=sum(values[d][t] for d in comparison["previous_session_dates"]
+                      for t in comparison["scope_ids"])
+            self.assertEqual(comparison["previous_value"],prior)
+            self.assertEqual(comparison["current_value"],row["value"])
+            self.assertEqual(comparison["change_usd"],row["value"]-prior)
+        self.assertIn("同範圍比較",render_markdown(r))
         self.assertEqual(metric(r,"ETF 1D calendar flow")["inputs"]["latest_fund_usd"]["IBIT"],
                          data["days"][-1]["perEtfUsd"]["IBIT"])
         self.assertIn("IBIT:",render_markdown(r))
