@@ -67,7 +67,18 @@ def fetch_live_transition_bundle(
         "endTime": as_of_ms,
         "limit": 100,
     }
+    source_failures = {}
+    def optional(name, url, params):
+        try:
+            return _get(url, params, http_json=getter)
+        except Exception as exc:
+            # No alternate endpoint, proxy, or retry to evade a denial.
+            source_failures[name] = {"error_type": type(exc).__name__,
+                                     "http_status": getattr(exc, "code", None)}
+            return None
+
     return {
+        "source_failures": source_failures,
         "schema_version": "CRT_BTC_TRANSITION_DIAGNOSTIC_INPUT_V0.1",
         "authority": {
             "formal_metric_authority": "NONE",
@@ -104,123 +115,111 @@ def fetch_live_transition_bundle(
             {**common, "interval": "5m"},
             http_json=getter,
         ),
-        "oi_history_5m": _get(
-            OI_HISTORY,
-            {**common, "period": "5m"},
-            http_json=getter,
-        ),
-        "premium_klines_5m": _get(
-            PREMIUM_KLINES,
-            {**common, "interval": "5m"},
-            http_json=getter,
-        ),
-        "funding_history": _get(
-            FUNDING_HISTORY,
+        "oi_history_5m": optional("oi_history_5m", OI_HISTORY, {**common, "period": "5m"}),
+        "premium_klines_5m": optional("premium_klines_5m", PREMIUM_KLINES, {**common, "interval": "5m"}),
+        "funding_history": optional(
+            "funding_history", FUNDING_HISTORY,
             {
                 "symbol": "BTCUSDT",
                 "startTime": as_of_ms - 24 * 60 * 60_000,
                 "endTime": as_of_ms,
                 "limit": 100,
             },
-            http_json=getter,
         ),
     }
 
 
-def _normalize_rows(bundle: dict[str, Any]) -> list[dict[str, float]]:
+BAR_MS = 300_000
+
+
+def _normalize_rows(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    """Spot owns its time grid; missing derivatives do not erase spot evidence."""
+    cutoff = int(_finite(bundle.get("as_of_ms"), "as_of_ms"))
     spot = bundle.get("spot_klines_5m")
-    oi = bundle.get("oi_history_5m")
-    premium = bundle.get("premium_klines_5m")
-    if not isinstance(spot, list) or not isinstance(oi, list) or not isinstance(premium, list):
-        raise TransitionDiagnosticError("5m diagnostic rows missing")
+    if not isinstance(spot, list):
+        raise TransitionDiagnosticError("5m spot rows missing")
 
-    spot_by: dict[int, list[Any]] = {}
+    def optional_index(raw, time_key, value_key):
+        if not isinstance(raw, list):
+            return {}
+        result = {}
+        try:
+            for item in raw:
+                timestamp = int(_finite(item[time_key], "derivative.timestamp"))
+                if timestamp > cutoff:
+                    continue
+                if timestamp in result or timestamp % BAR_MS:
+                    return {}
+                result[timestamp] = _finite(item[value_key], "derivative.value")
+            return result
+        except (ValueError, KeyError, TypeError, IndexError, OverflowError):
+            return {}
+
+    oi = optional_index(bundle.get("oi_history_5m"), "timestamp", "sumOpenInterest")
+    premium = optional_index(bundle.get("premium_klines_5m"), 0, 4)
+    rows = {}
     for row in spot:
-        if isinstance(row, list) and len(row) > 10:
-            spot_by[int(row[0])] = row
-
-    oi_by: dict[int, dict[str, Any]] = {}
-    for row in oi:
-        if isinstance(row, dict) and row.get("timestamp") is not None:
-            oi_by[int(row["timestamp"])] = row
-
-    premium_by: dict[int, list[Any]] = {}
-    for row in premium:
-        if isinstance(row, list) and len(row) > 4:
-            premium_by[int(row[0])] = row
-
-    rows: list[dict[str, float]] = []
-    for timestamp in sorted(set(spot_by) & set(oi_by) & set(premium_by)):
-        s = spot_by[timestamp]
-        o = oi_by[timestamp]
-        p = premium_by[timestamp]
-        quote_volume = _finite(s[7], "spot.quote_volume")
-        taker_buy_quote = _finite(s[10], "spot.taker_buy_quote")
-        rows.append(
-            {
-                "timestamp_ms": float(timestamp),
-                "open": _finite(s[1], "spot.open"),
-                "close": _finite(s[4], "spot.close"),
-                "quote_volume": quote_volume,
-                "taker_buy_quote": taker_buy_quote,
-                "oi_btc": _finite(o.get("sumOpenInterest"), "oi.sumOpenInterest"),
-                "premium_close": _finite(p[4], "premium.close"),
-            }
-        )
-    if len(rows) < 6:
-        raise TransitionDiagnosticError("insufficient aligned 5m rows")
-    return rows
+        if not isinstance(row, list) or len(row) <= 10:
+            raise TransitionDiagnosticError("malformed spot bar")
+        timestamp = int(_finite(row[0], "spot.open_time"))
+        if timestamp + BAR_MS > cutoff:
+            continue
+        if timestamp in rows or timestamp % BAR_MS or int(_finite(row[6], "spot.close_time")) != timestamp + BAR_MS - 1:
+            raise TransitionDiagnosticError("duplicate or misaligned closed spot bar")
+        volume, buy = _finite(row[7], "spot.quote_volume"), _finite(row[10], "spot.taker_buy_quote")
+        opened, closed = _finite(row[1], "spot.open"), _finite(row[4], "spot.close")
+        if not 0 <= buy <= volume or min(opened, closed) <= 0:
+            raise TransitionDiagnosticError("invalid spot price or quote volume")
+        oi_value = oi.get(timestamp)
+        rows[timestamp] = {"timestamp_ms": timestamp, "open": opened, "close": closed,
+                           "quote_volume": volume, "taker_buy_quote": buy,
+                           "oi_btc": oi_value if oi_value is not None and oi_value >= 0 else None,
+                           "premium_close": premium.get(timestamp)}
+    last = cutoff // BAR_MS * BAR_MS - BAR_MS
+    if any(last - i * BAR_MS not in rows for i in range(12)):
+        raise TransitionDiagnosticError("latest 60m closed spot grid incomplete")
+    # Only the contiguous trailing run can be used in time-window comparisons.
+    ordered = []
+    while last in rows:
+        ordered.append(rows[last])
+        last -= BAR_MS
+    return list(reversed(ordered))
 
 
-def _summary(rows: list[dict[str, float]]) -> dict[str, Any]:
+def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     if len(rows) < 2:
         raise TransitionDiagnosticError("summary requires at least two rows")
-    quote_volume = sum(row["quote_volume"] for row in rows)
-    taker_buy_quote = sum(row["taker_buy_quote"] for row in rows)
-    first_oi = rows[0]["oi_btc"]
-    last_oi = rows[-1]["oi_btc"]
-    first_price = rows[0]["open"]
-    last_price = rows[-1]["close"]
+    quote_volume = math.fsum(row["quote_volume"] for row in rows)
+    taker_buy_quote = math.fsum(row["taker_buy_quote"] for row in rows)
+    first_price, last_price = rows[0]["open"], rows[-1]["close"]
+    oi_complete = all(row["oi_btc"] is not None for row in rows)
+    premium_complete = all(row["premium_close"] is not None for row in rows)
+    first_oi, last_oi = rows[0]["oi_btc"], rows[-1]["oi_btc"]
     return {
         "bars": len(rows),
-        "start_ms": int(rows[0]["timestamp_ms"]),
-        "end_ms": int(rows[-1]["timestamp_ms"]),
+        "start_ms": rows[0]["timestamp_ms"],
+        "end_ms": rows[-1]["timestamp_ms"],
+        "end_exclusive_ms": rows[-1]["timestamp_ms"] + BAR_MS,
         "price_change_pct": ((last_price / first_price) - 1.0) * 100.0,
-        "oi_change_pct": ((last_oi / first_oi) - 1.0) * 100.0 if first_oi else None,
-        "premium_mean_bp": fmean(row["premium_close"] for row in rows) * 10_000.0,
-        "spot_buy_share_pct": (taker_buy_quote / quote_volume) * 100.0 if quote_volume else None,
+        "oi_change_pct": ((last_oi / first_oi) - 1.0) * 100.0 if oi_complete and first_oi else None,
+        "premium_mean_bp": fmean(row["premium_close"] for row in rows) * 10_000.0 if premium_complete else None,
+        "spot_buy_share_pct": taker_buy_quote / quote_volume * 100.0 if quote_volume else None,
         "spot_cvd_proxy_usd": 2.0 * taker_buy_quote - quote_volume,
+        "spot_quote_volume": quote_volume,
+        "spot_sell_quote_volume": quote_volume - taker_buy_quote,
+        "oi_scope": "FIRST_TO_LAST_ALIGNED_SNAPSHOTS" if oi_complete else "UNAVAILABLE",
     }
 
 
 def summarize_transition_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     rows = _normalize_rows(bundle)
-    recent = rows[-12:] if len(rows) >= 12 else rows
-    prior = rows[-24:-12] if len(rows) >= 24 else []
-    recent_30 = recent[-6:] if len(recent) >= 6 else recent
-    prior_30 = recent[-12:-6] if len(recent) >= 12 else []
-
-    strongest_index = 0
-    strongest_return = -math.inf
-    for index, row in enumerate(rows):
-        change = ((row["close"] / row["open"]) - 1.0) * 100.0
-        if change > strongest_return:
-            strongest_return = change
-            strongest_index = index
-    impulse = rows[max(0, strongest_index - 1) : min(len(rows), strongest_index + 2)]
-    if len(impulse) < 2:
-        impulse = rows[max(0, strongest_index - 1) : strongest_index + 1]
-
-    result: dict[str, Any] = {
-        "recent_60m": _summary(recent),
-        "impulse_window": _summary(impulse),
-    }
-    if prior:
-        result["prior_60m"] = _summary(prior)
-    if recent_30:
-        result["recent_30m"] = _summary(recent_30)
-    if prior_30:
-        result["prior_30m"] = _summary(prior_30)
+    recent = rows[-12:]
+    strongest_index = max(range(len(recent)), key=lambda i: recent[i]["close"] / recent[i]["open"])
+    impulse = recent[max(0, strongest_index-1):min(len(recent), strongest_index+2)]
+    result = {"recent_60m": _summary(recent), "impulse_window": _summary(impulse),
+              "recent_30m": _summary(recent[-6:]), "prior_30m": _summary(recent[:6])}
+    if len(rows) >= 24:
+        result["prior_60m"] = _summary(rows[-24:-12])
     return result
 
 
@@ -228,11 +227,19 @@ def _latest_funding_bp(bundle: dict[str, Any]) -> float | None:
     rows = bundle.get("funding_history")
     if not isinstance(rows, list) or not rows:
         return None
-    valid = [row for row in rows if isinstance(row, dict) and row.get("fundingRate") is not None]
-    if not valid:
+    cutoff = int(_finite(bundle.get("as_of_ms"), "as_of_ms"))
+    try:
+        visible = {}
+        for row in rows:
+            at = int(_finite(row["fundingTime"], "fundingTime"))
+            if not cutoff - 24 * 60 * 60_000 <= at <= cutoff:
+                continue
+            if at in visible:
+                return None
+            visible[at] = _finite(row["fundingRate"], "fundingRate")
+        return visible[max(visible)] * 10_000.0 if visible else None
+    except (ValueError, KeyError, TypeError, OverflowError):
         return None
-    latest = max(valid, key=lambda row: int(row.get("fundingTime", 0)))
-    return _finite(latest["fundingRate"], "fundingRate") * 10_000.0
 
 
 def _liquidation_context(snapshot: dict[str, Any] | None) -> dict[str, Any]:
@@ -254,8 +261,14 @@ def _liquidation_context(snapshot: dict[str, Any] | None) -> dict[str, Any]:
             "long_liquidation_usd": None,
             "short_share_pct": None,
         }
-    short_usd = float(one_hour.get("short_liquidation_usd", 0.0) or 0.0)
-    long_usd = float(one_hour.get("long_liquidation_usd", 0.0) or 0.0)
+    try:
+        short_usd = _finite(one_hour.get("short_liquidation_usd"), "short_liquidation_usd")
+        long_usd = _finite(one_hour.get("long_liquidation_usd"), "long_liquidation_usd")
+        if min(short_usd, long_usd) < 0:
+            raise TransitionDiagnosticError("negative liquidation")
+    except (ValueError, TypeError, OverflowError):
+        return {"state": "BLOCKED", "time_resolution": "ROLLING_1H",
+                "short_liquidation_usd": None, "long_liquidation_usd": None, "short_share_pct": None}
     total = short_usd + long_usd
     quality = str(snapshot.get("quality_state", ""))
     return {
@@ -365,7 +378,23 @@ def evaluate_transition_mechanisms(
     else:
         leverage_quality = "MIXED"
 
+    price_move = recent.get("price_change_pct")
+    if cvd is None or price_move is None:
+        sell_response = "UNAVAILABLE"
+    elif cvd >= 0:
+        sell_response = "NET_AGGRESSIVE_SELLING_NOT_OBSERVED"
+    elif price_move >= 0:
+        sell_response = "NET_SELL_FLOW_WITH_NONNEGATIVE_PRICE"
+    else:
+        sell_response = "NET_SELL_FLOW_WITH_PRICE_DECLINE"
     return {
+        "spot_sell_flow_price_response": {
+            "state": sell_response, "net_aggressive_flow_quote": cvd,
+            "price_change_pct": price_move,
+            "scope": "SAME_WINDOW_OBSERVATION_ONLY",
+            "passive_absorption_confirmed": False,
+            "requires_later_independent_test": True,
+        },
         "short_squeeze": squeeze,
         "long_fomo_rebuild": long_fomo,
         "spot_demand_absorption": absorption,
@@ -424,6 +453,9 @@ def build_transition_diagnostic_case(
         funding_latest_bp=funding_latest_bp,
         liquidation_context=liquidation,
     )
+    partial = (summaries["recent_60m"]["oi_change_pct"] is None
+               or summaries["recent_60m"]["premium_mean_bp"] is None
+               or funding_latest_bp is None)
     return {
         "schema_version": "CRT_BTC_TRANSITION_DIAGNOSTIC_V0.1",
         "state": "READY_FOR_ANALYST",
@@ -435,7 +467,9 @@ def build_transition_diagnostic_case(
         "formal_metric_authority": "NONE",
         "investment_threshold_authority": "NONE",
         "data_health": {
-            "state": "VALID_DIAGNOSTIC",
+            "state": "PARTIAL_DIAGNOSTIC" if partial else "VALID_DIAGNOSTIC",
+            "source_failures": bundle.get("source_failures", {}),
+            "spot_window_qualification": "CLOSED_CONTIGUOUS_60M",
             "scope": "BINANCE_BTCUSDT_DIRECTIONAL_EVENT_DIAGNOSTICS",
             "limitations": [
                 "Single-venue directional evidence; not a total-market claim.",
