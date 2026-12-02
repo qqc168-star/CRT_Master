@@ -106,7 +106,7 @@ jobs:
             radar/diagnostic/etf-original.json
           if-no-files-found: error
           retention-days: 3
-  official-source-alternative-probe:
+  official-rates-recovery:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     defaults:
@@ -117,58 +117,100 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Probe official upstream publication routes without changing registry
+      - name: Capture and calculate official upstream rate candidates, without formal substitution
         run: |
-          mkdir -p diagnostic/official
-          python - <<'PY'
-          import hashlib, json, re, time
+          mkdir -p diagnostic/rates
+          PYTHONPATH=src python - <<'PY'
+          import csv, hashlib, io, json, math, re, time
           from concurrent.futures import ThreadPoolExecutor
-          from pathlib import Path
-          from urllib.request import Request, urlopen
           from datetime import datetime, timezone
-          root = Path("diagnostic/official")
-          # Public research probes, not replacements for locked Source Gate inputs.
-          targets = {
-              "FRED_CPI_TABLE": "https://fred.stlouisfed.org/data/CPILFESL",
-              "FED_H10_BROAD": "https://www.federalreserve.gov/releases/h10/summary/jrxwtfb_nb.htm",
-              "FED_H15_RATES": "https://www.federalreserve.gov/releases/h15/current/",
-              "BLS_CPI_MISSING_NOTICE": "https://www.bls.gov/cpi/additional-resources/2025-federal-government-shutdown-impact-cpi-faq.htm",
-              "BLS_CPS_MISSING_NOTICE": "https://www.bls.gov/cps/methods/2025-federal-government-shutdown-impact-cps.htm",
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.request import Request, urlopen
+          from crt_radar.source_gate_runner import parse_rates_context
+          root=Path("diagnostic/rates")
+          targets={
+              "DTWEXBGS": ("https://www.federalreserve.gov/releases/h10/summary/jrxwtfb_nb.htm", "Nominal Broad Dollar Index"),
+              "DGS2": ("https://www.federalreserve.gov/datadownload/Preview.aspx?pi=400&preview=H15%2FH15%2FRIFLGFCY02_N.B&rel=H15", "RIFLGFCY02_N.B"),
+              "DFII10": ("https://www.federalreserve.gov/datadownload/Preview.aspx?pi=400&preview=H15%2FH15%2FRIFLGFCY10_XII_N.B&rel=H15", "RIFLGFCY10_XII_N.B"),
           }
+          class Tables(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.tables=[]; self.table=None; self.row=None; self.cell=None
+              def handle_starttag(self,tag,attrs):
+                  if tag=="table": self.table=[]
+                  elif tag=="tr" and self.table is not None: self.row=[]
+                  elif tag in ("td","th") and self.row is not None: self.cell=[]
+              def handle_data(self,data):
+                  if self.cell is not None: self.cell.append(data)
+              def handle_endtag(self,tag):
+                  if tag in ("td","th") and self.cell is not None:
+                      self.row.append(" ".join("".join(self.cell).split()));self.cell=None
+                  elif tag=="tr" and self.row is not None:
+                      self.table.append(self.row);self.row=None
+                  elif tag=="table" and self.table is not None:
+                      self.tables.append(self.table);self.table=None
+          def parse_day(s):
+              for fmt in ("%Y-%m-%d","%d-%b-%y","%m/%d/%Y"):
+                  try:return datetime.strptime(s,fmt).date().isoformat()
+                  except ValueError:pass
+              return None
           def probe(item):
-              key,url = item
-              started=time.monotonic()
-              row={"route":key,"url":url,"state":"BLOCKED"}
+              key,(url,marker)=item
+              row={"series":key,"url":url,"state":"BLOCKED"}
+              start=time.monotonic()
               try:
-                  with urlopen(Request(url,headers={"User-Agent":"CRT-Research-Diagnostic/1.0","Accept":"text/html"}),timeout=20) as response:
+                  with urlopen(Request(url,headers={"User-Agent":"CRT-Research-Diagnostic/1.0","Accept":"text/html"}),timeout=25) as response:
                       raw=response.read(5_000_001)
                       row.update(http_status=response.status,final_url=response.geturl())
                   row.update(retrieved_at_ms=int(time.time()*1000),bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
-                  if not raw or len(raw)>5_000_000:
-                      raise ValueError("empty or oversized response")
-                  body=raw.decode("utf-8",errors="replace")
-                  # These markers check route identity only, not series qualification or freshness.
-                  expected={"FRED_CPI_TABLE":"CPILFESL","FED_H10_BROAD":"Nominal Broad Dollar Index",
-                            "FED_H15_RATES":"Selected Interest Rates","BLS_CPI_MISSING_NOTICE":"October 2025",
-                            "BLS_CPS_MISSING_NOTICE":"October 2025"}[key]
-                  if expected.lower() not in body.lower():
-                      raise ValueError("expected publication marker absent")
+                  if not raw or len(raw)>5_000_000 or urlsplit(row["final_url"]).hostname!="www.federalreserve.gov":raise ValueError("response origin/size invalid")
                   (root/(key+".html")).write_bytes(raw)
-                  row.update(state="PUBLICATION_CAPTURED_NOT_QUALIFIED",marker=expected)
-              except Exception as exc:
-                  row["error"]=type(exc).__name__+": "+str(exc)[:200]
-              row["elapsed_ms"]=round((time.monotonic()-started)*1000)
-              return row
-          with ThreadPoolExecutor(max_workers=3) as pool:
-              rows=list(pool.map(probe,targets.items()))
-          result={"qualification":"DIAGNOSTIC_ONLY","source_change":"NONE","formal_authority":"NONE","routes":rows}
-          (root/"index.json").write_text(json.dumps(result,ensure_ascii=False),encoding="utf-8")
-          print(json.dumps(result,ensure_ascii=False))
+                  body=raw.decode("utf-8",errors="strict")
+                  if marker.lower() not in body.lower():raise ValueError("series marker absent")
+                  if re.search(r'<meta[^>]+http-equiv\s*=\s*["\x27]?refresh',body,re.I):raise ValueError("redirect shell is not data")
+                  p=Tables();p.feed(body); candidates=[]
+                  today=datetime.now(timezone.utc).date().isoformat()
+                  for table in p.tables:
+                      dates={}
+                      for cells in table:
+                          if len(cells)!=2:continue
+                          day=parse_day(cells[0])
+                          if day is None:continue
+                          if day>today or day in dates:raise ValueError("future/duplicate observation")
+                          val=cells[1]
+                          if val in ("ND","NA","N/A",".",""):dates[day]=None;continue
+                          value=float(val)
+                          if not math.isfinite(value) or (key=="DTWEXBGS" and value<=0):raise ValueError("invalid value")
+                          dates[day]=value
+                      valid=sorted((d,v) for d,v in dates.items() if v is not None)
+                      if len(valid)>=21:candidates.append(valid)
+                  if len(candidates)!=1:raise ValueError("unique 21-observation table not found")
+                  values=candidates[0][-21:]
+                  last,first=values[-1],values[0]
+                  if (datetime.now(timezone.utc).date()-datetime.fromisoformat(last[0]).date()).days>10:raise ValueError("observation age exceeds existing 10d limit")
+                  f=io.StringIO();wr=csv.writer(f,lineterminator="\n");wr.writerow(["observation_date",key]);wr.writerows(values)
+                  normalized=f.getvalue();(root/(key+"-normalized.csv")).write_text(normalized,encoding="utf-8")
+                  row.update(state="RESEARCH_ONLY",first=first,last=last,observations=21,normalized_sha256=hashlib.sha256(normalized.encode()).hexdigest())
+                  row["change"]=(100*math.log(last[1]/first[1])) if key=="DTWEXBGS" else 100*(last[1]-first[1])
+                  row["change_unit"]="log_percent" if key=="DTWEXBGS" else "bp"
+              except Exception as exc:row["error"]=type(exc).__name__+": "+str(exc)[:200]
+              row["elapsed_ms"]=round((time.monotonic()-start)*1000);return row
+          with ThreadPoolExecutor(max_workers=3) as pool:rows=list(pool.map(probe,targets.items()))
+          result={"qualification":"RESEARCH_ONLY","formal_authority":"NONE","source_registry_change":"NONE","rows":rows,"complete_rates_context":"BLOCKED"}
+          if all(row["state"]=="RESEARCH_ONLY" for row in rows):
+              # Reuse existing formula on explicitly normalized candidate inputs; never call Source Gate with these.
+              mapping={"broad_usd":"DTWEXBGS","real_10y":"DFII10","nominal_2y":"DGS2"}
+              result["candidate_calculation"]=parse_rates_context({k:(root/(v+"-normalized.csv")).read_text() for k,v in mapping.items()})
+              result["complete_rates_context"]="CANDIDATE_CALCULATED_NOT_FORMALLY_ADMITTED"
+          (root/"index.json").write_text(json.dumps(result,ensure_ascii=False),encoding="utf-8");print(json.dumps(result,ensure_ascii=False))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: crt-official-source-alternative-probe
-          path: radar/diagnostic/official/
+          name: crt-official-rates-recovery
+          path: radar/diagnostic/rates/
           if-no-files-found: error
           retention-days: 3
