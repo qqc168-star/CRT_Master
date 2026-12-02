@@ -106,3 +106,93 @@ jobs:
             radar/diagnostic/etf-original.json
           if-no-files-found: error
           retention-days: 3
+  fred-transport-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: radar
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Compare existing official CSV with bounded query (diagnostic only)
+        run: |
+          mkdir -p diagnostic/fred
+          python - <<'PY'
+          import csv, hashlib, io, json, time
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          root = Path("diagnostic/fred")
+          registry = json.loads(Path("CONFIG/SOURCE_REGISTRY_V1.2.json").read_text())
+          # These three are the first failing members in the real #191 receipt.
+          targets = {"CPILFESL": "core_cpi", "DTWEXBGS": "broad_usd", "BAMLH0A0HYM2": "high_yield_oas"}
+          now = datetime.now(timezone.utc).date()
+          start = (now - timedelta(days=730)).isoformat()
+          end = now.isoformat()
+          def run_one(item):
+              series, key = item
+              matches = [s["endpoints"][key] for s in registry["sources"] if key in s.get("endpoints", {})]
+              if len(matches) != 1 or matches[0] != "https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + series:
+                  raise ValueError("registry endpoint mismatch")
+              endpoint = matches[0]
+              results = []
+              samples = {}
+              for name, url in [("existing", endpoint), ("bounded", endpoint + "&" + urlencode({"cosd": start, "coed": end}))]:
+                  t = time.monotonic()
+                  row = {"series": series, "mode": name, "url": url, "state": "BLOCKED"}
+                  try:
+                      with urlopen(Request(url, headers={"User-Agent": "CRT-Research-Diagnostic/1.0", "Accept": "text/csv"}), timeout=15) as response:
+                          raw = response.read()
+                          row["http_status"] = response.status
+                          row["final_url"] = response.geturl()
+                      row["retrieved_at_ms"] = int(time.time()*1000)
+                      row["sha256"] = hashlib.sha256(raw).hexdigest()
+                      row["bytes"] = len(raw)
+                      (root/(series+"-"+name+".csv")).write_bytes(raw)
+                      reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+                      if reader.fieldnames is None or len(reader.fieldnames) != 2 or series not in reader.fieldnames:
+                          raise ValueError("unexpected CSV schema")
+                      dates = {}
+                      for record in reader:
+                          day = record[reader.fieldnames[0]]
+                          datetime.strptime(day, "%Y-%m-%d")
+                          if day in dates:
+                              raise ValueError("duplicate observation")
+                          dates[day] = record[series]
+                      if not dates:
+                          raise ValueError("empty CSV")
+                      if name == "bounded" and (min(dates) < start or max(dates) > end):
+                          raise ValueError("bounded query did not preserve requested interval")
+                      samples[name] = dates
+                      row.update(state="CAPTURED", rows=len(dates), first=min(dates), last=max(dates))
+                  except Exception as exc:
+                      row["error"] = type(exc).__name__ + ": " + str(exc)[:200]
+                      if hasattr(exc, "code"):
+                          row["http_status"] = exc.code
+                  row["elapsed_ms"] = round((time.monotonic()-t)*1000)
+                  results.append(row)
+              match = {"state": "NOT_VERIFIED"}
+              if len(samples)==2:
+                  expected = {d:v for d,v in samples["existing"].items() if start <= d <= end}
+                  match = {"state": "MATCH" if expected and expected == samples["bounded"] else "MISMATCH",
+                           "expected_rows": len(expected), "bounded_rows": len(samples["bounded"])}
+              return {"series": series, "requests": results, "comparison": match}
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              results = list(pool.map(run_one, targets.items()))
+          result = {"qualification": "DIAGNOSTIC_ONLY", "formal_authority": "NONE",
+                    "source_change": "NONE", "results": results}
+          (root/"index.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+          print(json.dumps(result, ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crt-fred-transport-isolation
+          path: radar/diagnostic/fred/
+          if-no-files-found: error
+          retention-days: 3
