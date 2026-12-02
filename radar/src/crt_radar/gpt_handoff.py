@@ -1864,7 +1864,7 @@ def _compact_supporting_context(market: dict[str, Any], authority: dict[str, Any
     if isinstance(overlay, dict):
         summary = {key: deepcopy(overlay[key]) for key in (
             "generated_at_ms", "scope", "authority", "formal_season",
-            "formal_season_status", "research_season", "transition_warning", "evidence_momentum")
+            "formal_season_status", "research_season", "transition_warning", "evidence_momentum", "research_policy")
             if key in overlay}
         summary["source_overlay_hash"] = overlay.get("overlay_hash")
         summary["lights"] = {name: {key: deepcopy(row[key]) for key in
