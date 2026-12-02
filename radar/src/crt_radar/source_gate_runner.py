@@ -764,6 +764,7 @@ def _evidence_envelope(
     parsed: dict[str, Any] | None,
     quality_state: str,
     quality_error: str | None = None,
+    validated_at_ms: int | None = None,
 ) -> dict[str, Any]:
     envelope = {
         "source_id": spec.source_id,
@@ -781,6 +782,10 @@ def _evidence_envelope(
     }
     if spec.parser_id == "BINANCE_PRICE_STRUCTURE_PROXY_V1":
         envelope["captured_at_ms"] = fetched.captured_at_ms
+        if parsed is not None and quality_state == "VALID_FRESH":
+            envelope["parsed_hash"] = sha256_hex(canonical_json_bytes(parsed))
+        if validated_at_ms is not None:
+            envelope["validated_at_ms"] = validated_at_ms
     envelope["evidence_hash"] = sha256_hex(canonical_json_bytes(envelope))
     return envelope
 
@@ -929,6 +934,7 @@ def run_source_gate(
         parsed_value: dict[str, Any] | None = None
         quality_state = "INVALID"
         quality_error: str | None = None
+        validated_at_ms = None
         if fetched.status != "OK":
             quality_state = "TRANSPORT_ERROR"
             quality_error = fetched.error
@@ -949,6 +955,10 @@ def run_source_gate(
                 _assert_fresh(parsed_value["as_of_ms"], now_ms=evaluation_ms, max_age_seconds=spec.max_age_seconds)
                 quality_state = "VALID_FRESH"
                 parsed[family] = parsed_value
+                # Only unpinned live retrieval owns a real validation clock.
+                # Offline overrides retain their old clocks, not today's time.
+                if spec.parser_id == "BINANCE_PRICE_STRUCTURE_PROXY_V1" and fetch_overrides is None and now_ms is None:
+                    validated_at_ms = int(time.time() * 1000)
             except Exception as exc:
                 quality_error = f"{type(exc).__name__}: {exc}"
                 quality_state = "STALE" if isinstance(exc, StaleData) else "INVALID"
@@ -962,6 +972,7 @@ def run_source_gate(
                 parsed=parsed_value,
                 quality_state=quality_state,
                 quality_error=quality_error,
+                validated_at_ms=validated_at_ms,
             )
         )
 
