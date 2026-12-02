@@ -252,17 +252,22 @@ jobs:
                                   day=parse_day(attrs.get("time_period",""))
                                   if day is None or day in values:raise ValueError("invalid/duplicate SDMX day")
                                   v=attrs.get("obs_value","")
-                                  if v.upper() in ("","ND","NA","N/A","."):values[day]=None
-                                  else:
+                                  status=attrs.get("obs_status","").upper()
+                                  if status=="ND" and v=="-9999":values[day]=None
+                                  elif status=="A":
                                       value=float(v)
-                                      if not math.isfinite(value):raise ValueError("nonfinite SDMX observation")
+                                      if not math.isfinite(value) or value==-9999:raise ValueError("invalid available SDMX observation")
                                       values[day]=value
+                                  else:raise ValueError("unverified SDMX status/value combination: "+status+"/"+v)
                               elif tag=="series" and event=="end":active=False
                               if event=="end":elem.clear()
                   if matched!=1:raise ValueError("exact DFII10 series not unique")
                   mismatches=[d for d,v in preview if values.get(d)!=v]
                   receipt["overlap_mismatches"]=mismatches
                   if mismatches:raise ValueError("SDMX/H15 preview overlap differs")
+                  # Do not count provider missing-value sentinels as observations.
+                  receipt["missing_observations"]=sum(v is None for v in values.values())
+                  receipt["available_observations"]=sum(v is not None for v in values.values())
                   valid=sorted((d,v) for d,v in values.items() if v is not None and d<=cutoff)
                   if len(valid)<21 or valid[-1][0]!=cutoff:raise ValueError("SDMX history incomplete through preview cutoff")
                   receipt.update(state="OVERLAP_VERIFIED",overlap_count=len(preview),valid_rows_through_cutoff=len(valid))
