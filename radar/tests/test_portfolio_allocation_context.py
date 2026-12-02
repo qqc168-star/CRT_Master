@@ -1246,6 +1246,40 @@ class EconomicHealthCounterevidenceTests(unittest.TestCase):
                 econ = build_common_equity_health(p, ri)["assets"]["MSTR"]["economic_health"]
                 self.assertEqual(econ["comparison"]["state"], "BLOCKED")
 
+    def test_confirmed_payment_gap_blocks_positive_health_independently_of_residual(self):
+        from copy import deepcopy
+        from crt_radar.treasury_company_ct import build_fixed_obligation_windows
+        from test_treasury_company_ct import burden, evidence, DAY
+        for case in ("confirmed", "conditional", "unqualified_cash", "unqualified_principal", "future"):
+            with self.subTest(case=case):
+                p = pack_for()
+                b = burden(CURRENT_TIME, usd_cash_usable_for_carry=True,
+                    cash_usability_basis_ref="cash-use",
+                    liquidity_valid_until_ms=REPLAY_TIME+DAY,
+                    liquidity_validity_basis_ref="current",
+                    liquidity_coverage_state="COMPLETE", liquidity_scope_ref="ALL_USABLE_LIQUIDITY")
+                if case == "unqualified_cash":
+                    b.pop("liquidity_scope_ref")
+                payment = evidence(CURRENT_TIME, source_class="SEC",
+                    payment_reference="synthetic-payment", due_at_ms=REPLAY_TIME+20*DAY,
+                    amount_usd=150, amount_basis_ref="contract",
+                    obligation_kind="DEBT_PRINCIPAL" if case == "unqualified_principal" else "DEBT_INTEREST",
+                    recognition="UNDECLARED_TERMS_SCENARIO" if case == "conditional" else "CONFIRMED")
+                if case == "future":
+                    payment["retrieval_time"] = REPLAY_TIME+1
+                windows = build_fixed_obligation_windows(burden=b, obligations=[payment],
+                    issuer_id=ISSUER["MSTR"], as_of_ms=REPLAY_TIME)
+                # Preserve the existing independently calculated dated-obligation organ.
+                p["asset_facts"]["items"][1]["evidence"]["fixed_obligation_windows"] = deepcopy(windows)
+                row = build_common_equity_health(p, residual_inputs())["assets"]["MSTR"]
+                if case == "confirmed":
+                    self.assertEqual(windows["first_proven_shortfall_date_ms"], payment["due_at_ms"])
+                    self.assertEqual(row["health_direction"], "BLOCKED")
+                    self.assertIn("CONFIRMED_PAYMENT_CASH_SHORTFALL_REQUIRES_ANALYST", row["health_reasons"])
+                else:
+                    self.assertEqual(row["health_direction"], "IMPROVING")
+                    self.assertNotIn("CONFIRMED_PAYMENT_CASH_SHORTFALL_REQUIRES_ANALYST", row["health_reasons"])
+
     def test_zero_claims_are_not_infinite_or_zero_coverage(self):
         p, ri = self.bound_case()
         burden = p["asset_facts"]["items"][1]["evidence"]["current"]
