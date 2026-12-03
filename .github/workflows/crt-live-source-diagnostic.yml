@@ -345,3 +345,73 @@ jobs:
           path: radar/diagnostic/rates/
           if-no-files-found: error
           retention-days: 3
+  stablecoin-component-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        working-directory: radar
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Isolate the existing two stablecoin components without changing Source Gate
+        run: |
+          mkdir -p diagnostic/stablecoin
+          PYTHONPATH=src python - <<'PY'
+          import hashlib, json, math, time
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from crt_radar.source_gate_runner import _stablecoin_series
+          root=Path("diagnostic/stablecoin")
+          registry=json.loads(Path("CONFIG/SOURCE_REGISTRY_V1.2.json").read_text())
+          spec=next(x for x in registry["sources"] if x["input_family"]=="CREDIT_LIQUIDITY_CONTEXT")
+          def read(key):
+              endpoint=spec["endpoints"][key]
+              identity={"usdt":"1","usdc":"2"}[key]
+              if endpoint!="https://stablecoins.llama.fi/stablecoincharts/all?stablecoin="+identity:
+                  raise ValueError("source registry identity changed")
+              result={"component":key,"source_url":endpoint,"state":"BLOCKED"}
+              try:
+                  with urlopen(Request(endpoint,headers={"User-Agent":"CRT-Research-Diagnostic/1.0","Accept":"application/json"}),timeout=20) as response:
+                      raw=response.read(5_000_001)
+                      if response.geturl()!=endpoint:raise ValueError("unexpected redirect")
+                  if not raw or len(raw)>5_000_000:raise ValueError("invalid response size")
+                  result.update(retrieved_at_ms=int(time.time()*1000),raw_sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw))
+                  data=json.loads(raw)
+                  series=_stablecoin_series(data,key.upper())
+                  if len({t for t,v in series})!=len(series):raise ValueError("duplicate observation")
+                  if any(t>result["retrieved_at_ms"] for t,v in series):raise ValueError("future observation")
+                  result.update(state="CAPTURED",valid_rows=len(series),latest_ms=series[-1][0])
+                  # Existing provider only; do not store ICE licensed raw series in Actions artifacts.
+                  (root/(key+".json")).write_bytes(raw)
+                  return result,dict(series)
+              except Exception as exc:
+                  result["error"]=type(exc).__name__+": "+str(exc)[:200]
+                  return result,{}
+          with ThreadPoolExecutor(max_workers=2) as pool:parts=list(pool.map(read,["usdt","usdc"]))
+          receipts=[p[0] for p in parts];u,c=[p[1] for p in parts]
+          result={"qualification":"RESEARCH_ONLY","formal_authority":"NONE","source_registry_change":"NONE","components":receipts,"stablecoin_state":"BLOCKED","credit_oas_state":"BLOCKED_NOT_EVALUATED_IN_THIS_JOB","complete_credit_context":"BLOCKED"}
+          if u and c:
+              # Match existing CRT exact-date semantics; never nearest-date fill.
+              latest=min(max(u),max(c));prior=latest-30*86400000
+              now=int(time.time()*1000)
+              if all(t in u and t in c for t in (latest,prior)) and 0<=now-latest<=spec["max_age_seconds"]*1000:
+                  a=u[latest]+c[latest];b=u[prior]+c[prior]
+                  if a>0 and b>0:
+                      result.update(stablecoin_state="RESEARCH_ONLY",latest_ms=latest,prior_ms=prior,
+                                    latest_total_usd=a,prior_total_usd=b,
+                                    stablecoin_supply_30d_log_change=100*math.log(a/b),
+                                    usdt_latest=u[latest],usdc_latest=c[latest],usdt_prior=u[prior],usdc_prior=c[prior])
+          (root/"index.json").write_text(json.dumps(result,ensure_ascii=False,allow_nan=False),encoding="utf-8")
+          print(json.dumps(result,ensure_ascii=False,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crt-stablecoin-component-recovery
+          path: radar/diagnostic/stablecoin/
+          if-no-files-found: error
+          retention-days: 3
