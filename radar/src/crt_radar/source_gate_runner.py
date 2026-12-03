@@ -113,10 +113,12 @@ def _http_get(
     endpoint_transports = spec.raw.get("endpoint_transports", {})
     started = time.perf_counter()
     last_error: Exception | None = None
+    failed_component: str | None = None
     for attempt in range(1, max_attempts + 1):
         try:
             fetched_payloads: dict[str, Any] = {}
             for key, endpoint in endpoints.items():
+                failed_component = key if endpoint_map is not None else None
                 request = urllib.request.Request(
                     endpoint,
                     headers={"User-Agent": USER_AGENT, "Accept": "application/json,text/csv,*/*"},
@@ -148,7 +150,8 @@ def _http_get(
         "ERROR",
         elapsed_ms=(time.perf_counter() - started) * 1000,
         attempts=attempt,
-        error=f"{type(last_error).__name__}: {last_error}",
+        error=(f"component={failed_component}: " if failed_component is not None else "")
+        + f"{type(last_error).__name__}: {last_error}",
     )
 
 
@@ -290,13 +293,39 @@ def _last_values(rows: list[tuple[int, float]], count: int, field: str) -> list[
     return rows[-count:]
 
 
+def _last_monthly_values(rows: list[tuple[int, float]], count: int, field: str) -> list[tuple[int, float]]:
+    """Require the calendar window used by the existing formula.
+
+    _fred_history drops missing observations; counting valid rows must not
+    silently move a 12-month or 3-month anchor. This check is not a release clock.
+    """
+    last = datetime.fromtimestamp(rows[-1][0] / 1000, tz=timezone.utc)
+    end = last.year * 12 + last.month - 1
+    start = end - count + 1
+    by_month: dict[int, tuple[int, float]] = {}
+    for row in rows:
+        date = datetime.fromtimestamp(row[0] / 1000, tz=timezone.utc)
+        month = date.year * 12 + date.month - 1
+        if month < start:
+            continue
+        if (date.day != 1 or date.hour or date.minute or date.second
+                or date.microsecond or month in by_month):
+            raise ContractViolation(f"{field}: invalid or duplicate monthly period")
+        by_month[month] = row
+    for month in range(start, end + 1):
+        if month not in by_month:
+            year, zero_month = divmod(month, 12)
+            raise ContractViolation(f"{field}: required calendar month {year:04d}-{zero_month+1:02d} missing")
+    return [by_month[month] for month in range(start, end + 1)]
+
+
 def parse_macro_context(payload: Any) -> dict[str, Any]:
     row = _require_mapping(payload, "macro context payload")
-    cpi = _last_values(_fred_history(row.get("core_cpi"), "CPILFESL"), 13, "CPILFESL")
-    unemployment = _last_values(_fred_history(row.get("unemployment"), "UNRATE"), 15, "UNRATE")
+    cpi = _last_monthly_values(_fred_history(row.get("core_cpi"), "CPILFESL"), 13, "CPILFESL")
+    unemployment = _last_monthly_values(_fred_history(row.get("unemployment"), "UNRATE"), 15, "UNRATE")
     effr_history = _fred_history(row.get("effr"), "EFFR")
     effr = effr_history[-1]
-    core_pce = _last_values(_fred_history(row.get("core_pce"), "PCEPILFE"), 13, "PCEPILFE")
+    core_pce = _last_monthly_values(_fred_history(row.get("core_pce"), "PCEPILFE"), 13, "PCEPILFE")
 
     cpi_values = [value for _, value in cpi]
     core_inflation_acceleration = (
@@ -321,6 +350,8 @@ def parse_macro_context(payload: Any) -> dict[str, Any]:
         "effective_fed_funds_rate_pct": effr[1],
         "effective_fed_funds_change_bp": 100.0 * (effr[1] - effr_history[-2][1])
             if len(effr_history) >= 2 else None,
+        "component_observed_at_ms": {"CPILFESL": cpi[-1][0], "UNRATE": unemployment[-1][0],
+            "EFFR": effr[0], "PCEPILFE": core_pce[-1][0]},
         "fed_funds_observed_at_ms": effr[0],
         "fed_funds_previous_at_ms": effr_history[-2][0] if len(effr_history) >= 2 else None,
         "core_inflation_acceleration": core_inflation_acceleration,
@@ -391,6 +422,7 @@ def parse_credit_liquidity_context(payload: Any) -> dict[str, Any]:
         "spot_btc_etp_flow_20d_pct_aum": None,
         "spot_btc_etp_flow_state": "COLLECTING_OFFICIAL_ISSUER_HISTORY",
         "stablecoin_universe": ["1:USDT", "2:USDC"],
+        "component_observed_at_ms": {"USDT_USDC_MATCHED": latest_ms, "BAMLH0A0HYM2": high_yield[-1][0]},
     }
 
 
@@ -746,6 +778,41 @@ def _assert_fresh(as_of_ms: int, *, now_ms: int, max_age_seconds: int) -> None:
         raise StaleData("source exceeds freshness policy")
 
 
+def _assert_parsed_fresh(parsed: dict[str, Any], *, spec: SourceSpec, now_ms: int) -> None:
+    """Apply the existing family freshness policy to every required component.
+
+    A new rates observation cannot refresh an older inflation or credit series.
+    Retain the original family cutoff semantics, scores and configured limits.
+    This does not establish exact release times or permit partial formal input.
+    """
+    _assert_fresh(parsed["as_of_ms"], now_ms=now_ms, max_age_seconds=spec.max_age_seconds)
+    fields = {
+        "FRED_MACRO_CONTEXT_V1": ("component_observed_at_ms", {"CPILFESL", "UNRATE", "EFFR", "PCEPILFE"}),
+        "FRED_RATES_CONTEXT_V1": ("level_observed_at_ms", {"broad_usd_index", "real_10y_yield_pct", "nominal_2y_yield_pct"}),
+        "CRT_CREDIT_LIQUIDITY_CONTEXT_V1": ("component_observed_at_ms", {"USDT_USDC_MATCHED", "BAMLH0A0HYM2"}),
+    }
+    if spec.parser_id not in fields:
+        return
+    key, required = fields[spec.parser_id]
+    clocks = parsed.get(key)
+    if not isinstance(clocks, dict) or set(clocks) != required:
+        raise ContractViolation("composite source component clocks missing")
+    for component, observed in clocks.items():
+        if type(observed) is not int or observed <= 0:
+            raise ContractViolation(component + ": invalid component observation clock")
+        try:
+            _assert_fresh(observed, now_ms=now_ms, max_age_seconds=spec.max_age_seconds)
+        except StaleData as exc:
+            # Monthly FRED dates identify a reference period, not release or
+            # vintage visibility. Keep the existing age bound fail-closed,
+            # but do not claim that an unverified release is actually stale.
+            if spec.parser_id == "FRED_MACRO_CONTEXT_V1" and component in {"CPILFESL", "UNRATE", "PCEPILFE"}:
+                raise ContractViolation(component + ": MONTHLY_RELEASE_CLOCK_UNVERIFIED") from exc
+            raise StaleData(component + ": " + str(exc)) from exc
+        except ContractViolation as exc:
+            raise ContractViolation(component + ": " + str(exc)) from exc
+
+
 def _payload_hash(payload: Any) -> str | None:
     if payload is None:
         return None
@@ -952,7 +1019,7 @@ def run_source_gate(
                     if spec.parser_id == "BINANCE_PRICE_STRUCTURE_PROXY_V1"
                     else parser(fetched.payload)
                 )
-                _assert_fresh(parsed_value["as_of_ms"], now_ms=evaluation_ms, max_age_seconds=spec.max_age_seconds)
+                _assert_parsed_fresh(parsed_value, spec=spec, now_ms=evaluation_ms)
                 quality_state = "VALID_FRESH"
                 parsed[family] = parsed_value
                 # Only unpinned live retrieval owns a real validation clock.
