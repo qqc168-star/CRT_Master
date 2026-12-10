@@ -1,0 +1,105 @@
+name: CRT SEC originals one-shot (public research only)
+on:
+  push:
+    branches: [diagnostic/sec-originals-20261210]
+    paths: ['.github/workflows/crt-sec-originals-once.yml']
+permissions:
+  contents: read
+jobs:
+  capture:
+    if: github.ref == 'refs/heads/diagnostic/sec-originals-20261210'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Capture official SEC originals using existing project contact
+        env:
+          PYTHONPATH: radar/src
+        run: |
+          python - <<'PY'
+          import ast, hashlib, json, time
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from crt_radar.issuer_ratio_market_health_source import _document_url, _accepted_ms, ASSETS, SEC_SUBMISSIONS, build_archived_issuer_ct_inputs
+          root=Path('diagnostic/sec-once')
+          dest=root/'sec-disclosures'
+          dest.mkdir(parents=True,exist_ok=False)
+          tree=ast.parse(Path('scripts/download_sec.py').read_text())
+          ua=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
+                  and any(isinstance(t,ast.Name) and t.id=='USER_AGENT' for t in n.targets))
+          assert isinstance(ua,str) and '@' in ua
+          targets={'ASST':['0001628280-26-077537','0001628280-26-077662','0001628280-26-071332'],
+                   'MSTR':['0001193125-26-488929']}
+          result={'state':'PUBLIC_RESEARCH_ONLY','formal_mnav':'BLOCKED','sources':{},'action_output':'NONE'}
+          manifest=[]
+          def capture(url,path,typ):
+              # SEC fair-access identification and conservative request rate.
+              time.sleep(.5)
+              with urlopen(Request(url,headers={'User-Agent':ua,'Accept-Encoding':'identity',
+                           'Accept':'application/json,text/html'}),timeout=20) as response:
+                  if response.status!=200 or response.geturl()!=url:
+                      raise ValueError('UNEXPECTED_RESPONSE_ORIGIN')
+                  content_type=response.headers.get('Content-Type','').lower()
+                  if typ not in content_type: raise ValueError('WRONG_CONTENT_TYPE')
+                  raw=response.read(10_000_001)
+              if not 0<len(raw)<=10_000_000:raise ValueError('INVALID_BYTE_COUNT')
+              now=int(time.time()*1000)
+              path.write_bytes(raw)
+              return raw,now,hashlib.sha256(raw).hexdigest()
+          def error(e):
+              return dict(state='BLOCKED',reason=type(e).__name__,http_status=getattr(e,'code',None))
+          for asset,accessions in targets.items():
+              row={'state':'BLOCKED','documents':[]}
+              result['sources'][asset]=row
+              try:
+                  cik=ASSETS[asset]['cik']
+                  raw,at,digest=capture(f'{SEC_SUBMISSIONS}/CIK{cik}.json',dest/f'{asset}-submissions.json','json')
+                  data=json.loads(raw)
+                  assert int(data['cik'])==int(cik)
+                  recent=data['filings']['recent']
+                  mapping={a:i for i,a in enumerate(recent['accessionNumber'])}
+                  row['index']={'raw_sha256':digest,'retrieved_at_ms':at,'bytes':len(raw)}
+                  row['later_filings']=[dict(accession=a,form=recent['form'][i],
+                      accepted=recent['acceptanceDateTime'][i],primary=recent['primaryDocument'][i])
+                      for a,i in mapping.items() if recent['filingDate'][i]>='2026-12-07' and a not in accessions]
+                  for acc in accessions:
+                      doc={'accession':acc,'state':'BLOCKED'}
+                      row['documents'].append(doc)
+                      try:
+                          i=mapping[acc]
+                          primary=recent['primaryDocument'][i]
+                          accepted=recent['acceptanceDateTime'][i]
+                          url=_document_url(cik,acc,primary)
+                          html,ret,sha=capture(url,dest/f'{asset}-{acc}.html','html')
+                          if not 0<_accepted_ms(accepted)<=at<=ret:raise ValueError('INVALID_CLOCK')
+                          manifest.append(dict(asset=asset,accession=acc,primary=primary,source_url=url,
+                              accepted=accepted,retrieved_at_ms=ret,raw_sha256=sha,
+                              issuer_index_raw_sha256=digest,issuer_index_retrieved_at_ms=at))
+                          doc.update(state='CAPTURED_RAW',bytes=len(html),raw_sha256=sha,
+                                     accepted=accepted,retrieved_at_ms=ret,source_url=url)
+                      except Exception as e:doc.update(error(e))
+                  row['state']='TARGET_BYTES_CAPTURED' if all(d['state']=='CAPTURED_RAW' for d in row['documents']) else 'PARTIAL'
+              except Exception as e:row.update(error(e))
+          (dest/'manifest.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
+          try:
+              parsed=build_archived_issuer_ct_inputs(root,as_of_ms=int(time.time()*1000))
+              (root/'parsed-research.json').write_text(json.dumps(parsed,ensure_ascii=False,allow_nan=False),encoding='utf-8')
+              result['archive_replay']={a:{'asset_rows':len(v['asset_history']),
+                  'observations':len(v['source_binding']['observations']),
+                  'blockers':v['source_binding']['blockers']} for a,v in parsed.items()}
+          except Exception as e:result['archive_replay']=error(e)
+          (root/'capture-index.json').write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding='utf-8')
+          print(json.dumps(result,ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crt-sec-originals-once
+          path: diagnostic/sec-once/
+          if-no-files-found: error
+          retention-days: 7
