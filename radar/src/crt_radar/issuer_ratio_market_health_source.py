@@ -291,23 +291,36 @@ def capture_strategy_shares_archive(
         raise ValueError("SHARES_EXPECTED_ANCHOR_INVALID")
     directory = Path(root) / "shares-raw"
     directory.mkdir(parents=True, exist_ok=True)
-    notes, note_raw = _capture_strategy_html(STRATEGY_NOTES_URL, directory, "notes")
-    observations, errors, matched = [], [], []
+    observations, errors, matched, raw_captures = [], [], [], []
+    notes, note_raw = None, None
+    try:
+        notes, note_raw = _capture_strategy_html(STRATEGY_NOTES_URL, directory, "notes")
+    except (ValueError, OSError, UnicodeError) as exc:
+        errors.append(dict(source_url=STRATEGY_NOTES_URL, reason=type(exc).__name__,
+                           http_status=getattr(exc, "code", None)))
     for url in STRATEGY_SHARES_URLS:
         try:
             entry, raw = _capture_strategy_html(url, directory, "shares")
+            raw_captures.append(entry)
+            if note_raw is None:
+                # Independent byte capture is still useful; qualification is not.
+                continue
             rows = parse_strategy_shares(raw, note_raw, retrieved_at_ms=entry["retrieved_at_ms"])
             current = rows[-1]
             observations.append(dict(**entry, current=current))
             if current["as_of_date"] == expected_date and current["btc_holdings"] == expected_btc:
                 matched.append((entry, rows))
         except (ValueError, OSError, UnicodeError) as exc:
-            errors.append(dict(source_url=url, reason=str(exc)))
+            errors.append(dict(source_url=url, reason=type(exc).__name__,
+                               detail=str(exc), http_status=getattr(exc, "code", None)))
     result = dict(state="BLOCKED", formal_valuation_state="BLOCKED",
         qualification="RESEARCH_ONLY", expected_anchor=dict(as_of_date=expected_date,
         btc_holdings=expected_btc, authority="CALLER_SUPPLIED_CROSS_CHECK_NOT_SEC_RECEIPT"),
-        observations=observations, errors=errors, notes=notes, action_output="NONE")
-    if any(r["current"]["as_of_date"] > expected_date for r in observations):
+        observations=observations, raw_captures=raw_captures, errors=errors,
+        notes=notes, action_output="NONE")
+    if note_raw is None:
+        result["reason"] = "SHARES_SEMANTIC_SOURCE_UNAVAILABLE"
+    elif any(r["current"]["as_of_date"] > expected_date for r in observations):
         result["reason"] = "SHARES_EXPECTED_ANCHOR_SUPERSEDED"
     elif any(r["current"]["as_of_date"] == expected_date
              and r["current"]["btc_holdings"] != expected_btc for r in observations):

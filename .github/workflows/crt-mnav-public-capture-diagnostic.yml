@@ -5,6 +5,7 @@ on:
       - fix/mnav-point-in-time-candidate-20261210
     paths:
       - '.github/workflows/crt-mnav-public-capture-diagnostic.yml'
+      - 'radar/src/crt_radar/issuer_ratio_market_health_source.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -53,7 +54,8 @@ jobs:
               save(root / "strategy-shares-result.json", shares)
               result["sources"]["strategy_shares"] = {
                   "state": shares["state"], "reason": shares["reason"],
-                  "current": shares.get("current"), "observations": [
+                  "current": shares.get("current"), "errors": shares.get("errors"),
+                  "raw_captures": shares.get("raw_captures"), "observations": [
                       {"source_url": r["source_url"], "sha256": r["sha256"],
                        "current": r["current"]} for r in shares.get("observations", [])]}
           except Exception as exc:

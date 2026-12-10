@@ -76,3 +76,22 @@ class StrategyCaptureCandidateTests(unittest.TestCase):
         self.assertEqual(_reported_strive_all_dilutive_scope(text), scope)
         self.assertIsNone(_reported_strive_all_dilutive_scope("Assumed Fully Diluted Shares Outstanding represents other shares."))
         self.assertIsNone(_reported_strive_all_dilutive_scope(text + " " + text))
+
+    def test_notes_unavailable_does_not_prevent_independent_capture(self):
+        from urllib.error import HTTPError
+        visited = []
+        def capture(url, directory, name):
+            visited.append(url)
+            if url == STRATEGY_NOTES_URL:
+                raise HTTPError(url, 403, "Forbidden", None, None)
+            return capture_stub(url, directory, name)
+        with tempfile.TemporaryDirectory() as root, patch(
+                "crt_radar.issuer_ratio_market_health_source._capture_strategy_html", side_effect=capture), patch(
+                "crt_radar.issuer_ratio_market_health_source.parse_strategy_shares") as parse:
+            out = capture_strategy_shares_archive(root, expected_date="2026-12-06", expected_btc=853000)
+            self.assertEqual(visited, [STRATEGY_NOTES_URL, *STRATEGY_SHARES_URLS])
+            self.assertEqual(len(out["raw_captures"]), 2)
+            self.assertEqual(out["reason"], "SHARES_SEMANTIC_SOURCE_UNAVAILABLE")
+            self.assertEqual(out["formal_valuation_state"], "BLOCKED")
+            self.assertEqual(out["errors"][0]["http_status"], 403)
+            parse.assert_not_called()
