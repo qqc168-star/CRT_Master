@@ -36,7 +36,8 @@ def _finite_copy(value):
 
 
 def _component_reason(asset: str, values: dict, evidence: Any,
-                      share_basis_ref: Any, as_of_ms: Any) -> str | None:
+                      share_basis_ref: Any, as_of_ms: Any, *,
+                      require_same_effective_time: bool = True) -> str | None:
     if type(as_of_ms) is not int or as_of_ms <= 0:
         return "MNAV_EVALUATION_TIME_REQUIRED"
     if not isinstance(evidence, dict):
@@ -76,7 +77,7 @@ def _component_reason(asset: str, values: dict, evidence: Any,
                 or clocks != sorted(clocks) or clocks[-1] > as_of_ms):
             return "MNAV_COMPONENT_TIME_NOT_QUALIFIED"
         effective.append(clocks[0])
-    if len(set(effective)) != 1:
+    if require_same_effective_time and len(set(effective)) != 1:
         return "MNAV_COMPONENT_EFFECTIVE_TIME_MISMATCH"
     shares = evidence["diluted_shares"]
     if (shares.get("basis_ref") != share_basis_ref
@@ -84,6 +85,11 @@ def _component_reason(asset: str, values: dict, evidence: Any,
             or shares.get("coverage_state") != "COMPLETE"):
         return "MNAV_DILUTION_SCOPE_NOT_QUALIFIED"
     return None
+
+
+def _market_values(values: dict) -> tuple[float, float]:
+    return (float(values['diluted_shares']) * float(values['equity_price_usd']),
+            float(values['btc_holdings']) * float(values['btc_price_usd']))
 
 
 def build_diluted_equity_mnav(
@@ -138,8 +144,7 @@ def build_diluted_equity_mnav(
     reason = _component_reason(asset, values, input_evidence, share_basis_ref, as_of_ms)
     if reason:
         return blocked(reason)
-    cap = float(diluted_shares) * float(equity_price_usd)
-    btc_value = float(btc_holdings) * float(btc_price_usd)
+    cap, btc_value = _market_values(values)
     if not _is_positive_number(cap) or not _is_positive_number(btc_value):
         return blocked("MNAV_PRODUCT_NONFINITE")
     # Backward field names are checked aliases, never alternative formulas.
@@ -212,3 +217,91 @@ def validate_compact_mnav_evidence(row: Any, *, asset_id: str, as_of_ms: int) ->
         **{key: inputs.get(key) for key in (*COMPONENTS, "diluted_equity_market_cap_usd", "btc_market_value_usd")},
         asset_nav_usd=inputs.get("btc_market_value_usd"))
     return validate_diluted_mnav_evidence(receipt, as_of_ms=as_of_ms, asset_id=asset_id)
+
+
+# Isolated candidate. No production caller or formal eligibility is added.
+# "Latest publicly disclosed" is not "actual holdings unchanged".
+DISCLOSED_CANDIDATE_VERSION = "CRT_MNAV_DISCLOSED_POINT_IN_TIME_CANDIDATE_V0.1"
+
+
+def build_disclosed_mnav_candidate(
+    *, asset_id: str, diluted_shares: float, equity_price_usd: float,
+    btc_holdings: float, btc_price_usd: float, share_basis_ref: str,
+    input_evidence: dict, as_of_ms: int, valuation_ms: int,
+    issuer_selection: dict | None = None,
+) -> dict[str, Any]:
+    """Research-only proposal; consume already qualified archive facts.
+
+    An upstream verified issuer scan must bind the selected facts and prove
+    coverage of the public disclosure set through valuation_ms. This is not
+    proof that unpublished issuer holdings were unchanged. No self-signed
+    receipt, timestamp rewrite, implicit expiry, or trade authorization.
+    Raw archive/authority validation remains upstream, as in the formal builder.
+    """
+    asset = str(asset_id).strip().upper()
+    if asset not in ISSUERS:
+        raise ValueError("candidate is only enabled for MSTR or ASST")
+    values = dict(diluted_shares=diluted_shares, equity_price_usd=equity_price_usd,
+                  btc_holdings=btc_holdings, btc_price_usd=btc_price_usd)
+    result = dict(candidate_version=DISCLOSED_CANDIDATE_VERSION,
+        formula_version=FORMULA_VERSION, denominator_basis=DENOMINATOR_BASIS,
+        asset_id=asset, state="BLOCKED", research_mnav=None,
+        formal_action_critical_state="BLOCKED", evidence_authority="RESEARCH_ONLY",
+        valuation_ms=valuation_ms, as_of_ms=as_of_ms, **values,
+        share_basis_ref=share_basis_ref, input_evidence=deepcopy(input_evidence),
+        issuer_selection=deepcopy(issuer_selection),
+        action_output="NONE", external_action_authority="NONE",
+        external_action_performed=False)
+
+    def finish(reason):
+        return _finite_copy({**result, "reason": reason})
+
+    if (type(valuation_ms) is not int or type(as_of_ms) is not int
+            or not 0 < valuation_ms <= as_of_ms):
+        return finish("CANDIDATE_VALUATION_TIME_INVALID")
+    if any(not _is_positive_number(v) for v in values.values()):
+        return finish("MNAV_COMPONENT_INPUT_INVALID")
+    reason = _component_reason(asset, values, input_evidence, share_basis_ref,
+                               as_of_ms, require_same_effective_time=False)
+    if reason:
+        return finish(reason)
+    for field in ("equity_price_usd", "btc_price_usd"):
+        row = input_evidence[field]
+        if row["effective_time"] != valuation_ms:
+            return finish("CANDIDATE_MARKET_TIME_MISMATCH")
+        if row.get("price_basis") != "ALIGNED_COMPLETED_INTERVAL":
+            return finish("CANDIDATE_MARKET_BASIS_UNPROVEN")
+    for field in ("diluted_shares", "btc_holdings"):
+        row = input_evidence[field]
+        if row["first_seen_time"] > valuation_ms:
+            return finish("CANDIDATE_ISSUER_FACT_NOT_VISIBLE_AT_VALUATION")
+    scan = issuer_selection
+    if (not isinstance(scan, dict) or scan.get("verification_state") != "VALIDATED"
+            or scan.get("coverage_state") != "COMPLETE"
+            or scan.get("issuer_id") != ISSUERS[asset]
+            or scan.get("coverage_through_ms") != valuation_ms
+            or type(scan.get("retrieval_time")) is not int
+            or not valuation_ms <= scan["retrieval_time"] <= as_of_ms
+            or not isinstance(scan.get("source_ref"), str) or not scan["source_ref"].strip()
+            or not isinstance(scan.get("raw_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", scan["raw_sha256"])):
+        return finish("CANDIDATE_ISSUER_SELECTION_UNPROVEN")
+    selected = scan.get("selected_facts")
+    if not isinstance(selected, dict):
+        return finish("CANDIDATE_ISSUER_SELECTION_UNPROVEN")
+    for field in ("diluted_shares", "btc_holdings"):
+        row = input_evidence[field]
+        proof = row.get("source_evidence")
+        raw_hash = row.get("raw_sha256", proof.get("raw_sha256") if isinstance(proof, dict) else None)
+        if selected.get(field) != dict(source_ref=row["source_ref"], raw_sha256=raw_hash,
+                                      effective_time=row["effective_time"], value=row["value"]):
+            return finish("CANDIDATE_ISSUER_SELECTION_MISMATCH")
+    cap, btc_value = _market_values(values)
+    if not _is_positive_number(cap) or not _is_positive_number(btc_value):
+        return finish("MNAV_PRODUCT_NONFINITE")
+    ratio = cap / btc_value
+    if not _is_positive_number(ratio):
+        return finish("MNAV_RESULT_NONFINITE")
+    result.update(state="RESEARCH_AVAILABLE", research_mnav=ratio,
+                  diluted_equity_market_cap_usd=cap, btc_market_value_usd=btc_value)
+    return finish("QUALIFIED_DISCLOSED_POINT_IN_TIME_RESEARCH_ONLY")
