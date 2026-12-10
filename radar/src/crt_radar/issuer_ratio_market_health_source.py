@@ -36,6 +36,10 @@ ASSETS = {
 
 NY = ZoneInfo("America/New_York")
 
+# Explicit research-only aliases; never trust redirects or arbitrary domains.
+STRATEGY_SHARES_URLS = ('https://www.strategy.com/shares', 'https://www.strategy.com/zh/shares')
+STRATEGY_NOTES_URL = 'https://www.strategy.com/notes'
+
 
 class _LedgerTable(HTMLParser):
     """Keep cells within their own table/row; totals are not observations."""
@@ -215,7 +219,8 @@ def _archived_strategy_shares(root: Path, as_of_ms: int, path: Path) -> list[dic
             raise ValueError('SHARES_RECEIPT_INVALID')
         digest = entry.get('sha256', '')
         retrieved, first_seen = entry.get('retrieved_at_ms'), entry.get('first_seen_at_ms')
-        if (entry.get('source_url') != 'https://www.strategy.com/' + name
+        allowed = STRATEGY_SHARES_URLS if name == 'shares' else (STRATEGY_NOTES_URL,)
+        if (entry.get('source_url') not in allowed
                 or entry.get('http_status') != 200 or not isinstance(digest, str)
                 or not re.fullmatch('[a-f0-9]{64}', digest)
                 or type(retrieved) is not int or type(first_seen) is not int
@@ -241,6 +246,106 @@ def _archived_strategy_shares(root: Path, as_of_ms: int, path: Path) -> list[dic
                      'ASSUMED_CONVERSION_NOT_ACTUAL_DEBT_EXTINGUISHMENT',
                      'NOT_RESIDUAL_VALUE_OR_FORMAL_MNAV'], action_output='NONE'))
     return observations
+
+
+def _capture_strategy_html(url: str, directory: Path, name: str) -> tuple[dict, bytes]:
+    """Retain actual bytes and the local capture clock, not a publication clock."""
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "CRT-Radar read-only source gate",
+        "Accept": "text/html", "Accept-Encoding": "identity",
+        "Cache-Control": "no-cache",
+    })
+    with urllib.request.urlopen(request, timeout=20) as response:
+        content_type = response.headers.get("Content-Type", "")
+        if (response.status != 200 or response.geturl() != url
+                or not content_type.lower().startswith("text/html")):
+            raise ValueError("STRATEGY_SHARES_TRANSPORT_INVALID")
+        raw = response.read()
+    retrieved = int(time.time() * 1000)
+    digest = hashlib.sha256(raw).hexdigest()
+    path = directory / f"{name}-{digest}.html"
+    try:
+        with path.open("xb") as handle:
+            handle.write(raw)
+    except FileExistsError:
+        if path.read_bytes() != raw:
+            raise ValueError("SHARES_ARCHIVE_CONFLICT")
+    return dict(source_url=url, http_status=200, content_type=content_type,
+                sha256=digest, length=len(raw), retrieved_at_ms=retrieved,
+                first_seen_at_ms=retrieved), raw
+
+
+def capture_strategy_shares_archive(
+    root: str | Path, *, expected_date: str, expected_btc: float
+) -> dict:
+    """Research-only raw acquisition. Caller supplies a checked SEC anchor.
+
+    The anchor is a rejection check, not a self-certified SEC receipt.
+    No forward fill, effective-time inference or formal qualification.
+    All successfully fetched raw pages are retained, including stale variants.
+    """
+    if (not isinstance(expected_date, str)
+            or datetime.strptime(expected_date, "%Y-%m-%d").date().isoformat() != expected_date
+            or type(expected_btc) not in (int, float)
+            or not math.isfinite(expected_btc) or expected_btc <= 0):
+        raise ValueError("SHARES_EXPECTED_ANCHOR_INVALID")
+    directory = Path(root) / "shares-raw"
+    directory.mkdir(parents=True, exist_ok=True)
+    notes, note_raw = _capture_strategy_html(STRATEGY_NOTES_URL, directory, "notes")
+    observations, errors, matched = [], [], []
+    for url in STRATEGY_SHARES_URLS:
+        try:
+            entry, raw = _capture_strategy_html(url, directory, "shares")
+            rows = parse_strategy_shares(raw, note_raw, retrieved_at_ms=entry["retrieved_at_ms"])
+            current = rows[-1]
+            observations.append(dict(**entry, current=current))
+            if current["as_of_date"] == expected_date and current["btc_holdings"] == expected_btc:
+                matched.append((entry, rows))
+        except (ValueError, OSError, UnicodeError) as exc:
+            errors.append(dict(source_url=url, reason=str(exc)))
+    result = dict(state="BLOCKED", formal_valuation_state="BLOCKED",
+        qualification="RESEARCH_ONLY", expected_anchor=dict(as_of_date=expected_date,
+        btc_holdings=expected_btc, authority="CALLER_SUPPLIED_CROSS_CHECK_NOT_SEC_RECEIPT"),
+        observations=observations, errors=errors, notes=notes, action_output="NONE")
+    if any(r["current"]["as_of_date"] > expected_date for r in observations):
+        result["reason"] = "SHARES_EXPECTED_ANCHOR_SUPERSEDED"
+    elif any(r["current"]["as_of_date"] == expected_date
+             and r["current"]["btc_holdings"] != expected_btc for r in observations):
+        result["reason"] = "SHARES_SAME_DATE_BTC_CONFLICT"
+    elif not matched:
+        result["reason"] = "SHARES_EXPECTED_ANCHOR_NOT_FOUND"
+    elif any(rows[-1] != matched[0][1][-1] for _, rows in matched):
+        result["reason"] = "SHARES_SAME_DATE_SCOPE_OR_VALUE_CONFLICT"
+    else:
+        entry, rows = max(matched, key=lambda pair: pair[0]["retrieved_at_ms"])
+        result.update(state="RESEARCH_AVAILABLE", reason="SOURCE_BOUND_DATE_ONLY",
+            shares=entry, current=rows[-1])
+        # The existing archive reader verifies hashes/length and re-parses.
+        # Exclusive receipt creation prevents overwriting an earlier capture.
+        receipt = directory / f"retrieval-{entry['retrieved_at_ms']}-{entry['sha256']}.json"
+        with receipt.open("x", encoding="utf-8") as handle:
+            json.dump(result, handle, indent=2, ensure_ascii=False)
+    return result
+
+
+def _reported_strive_settled_btc(text: str, *, disclosed: int) -> dict | None:
+    """Recognize an explicit completed settlement, never a projected purchase."""
+    if not re.search(r"Amendment No\.\s*\d+ on Form 8-K/A", text, re.I):
+        return None
+    pattern = (r"on (" + DATE_RE + r"),\s*the Company settled the previously reported purchase of "
+               r"approximately\s+" + NUMBER + r"\s+bitcoin[^.]*?(?:\.[0-9]+[^.]*?)?\.\s*"
+               r"Following this transaction, the Company holds\s+(?P<total>" + NUMBER + r")\s+bitcoin")
+    matches = list(re.finditer(pattern, text, re.I))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    at = _date_ms(match)
+    value = _scale(match.group("total"))
+    if at > disclosed or not math.isfinite(value) or value <= 0:
+        return None
+    return dict(effective_at_ms=at, btc_holdings=value,
+                qualification="SOURCE_BOUND_REPORTED_SETTLED",
+                formal_valuation_state="BLOCKED", active_for_calculation=False)
 
 
 def collect_ledger_states(*, raw_archive_dir: Path | None = None) -> list[dict[str, Any]]:
@@ -1265,6 +1370,11 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 for field in ("usd_cash_usd", "usd_reserve_usd") if field in values}
             return row
         if asset == "ASST":
+            settled = _reported_strive_settled_btc(text, disclosed=disclosed)
+            if settled and parent_evidence is None:
+                out['source_binding']['observations'].append(dict(
+                    **meta(settled['effective_at_ms'], 'ASST_REPORTED_SETTLED_BTC_ONLY'),
+                    **settled, claim='REPORTED_SETTLED_BTC_NOT_SYNCHRONIZED_ADSO'))
             from .strive_capital_fact_adapter import build_strive_capital_reflexivity_input
             out["source_binding"]["observations"].extend(
                 _archived_strive_financing_observations(raw, text, meta, disclosed))
@@ -1328,6 +1438,16 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                     period_fact("btc-purchase", "FUNDING_SOURCE_UNRESOLVED", "BTC_PURCHASE",
                         btc_change=_scale(purchase.group(1)))
             elif states:
+                # New disclosure wording does not prove scope COMPLETE.
+                # Preserve the reported pair rather than discard it or promote it.
+                if basis_text and "all potentially dilutive securities" in basis_text.group(1):
+                    for state in states:
+                        out["source_binding"]["observations"].append(dict(
+                            **meta(state["effective_at_ms"], "ASST_AFDS_REPORTED_SCOPE_UNPROVEN:" + digest),
+                            claim="REPORTED_AFDS_PAIR_RESEARCH_ONLY",
+                            btc_holdings=state["btc_holdings"], diluted_shares=state["diluted_shares"],
+                            dilution_scope=basis_text.group(1), coverage_state="PARTIAL",
+                            formal_valuation_state="BLOCKED", active_for_calculation=False))
                 block(asset, "asset_history", "AFDS_BASIS_UNVERIFIED")
             rate = re.search(r"rate per annum on the Company[’']s SATA Stock at ([\d.]+)%, effective for periods commencing on or after (" + DATE_RE + r")", text, re.I)
             if rate:
@@ -1498,6 +1618,9 @@ def _parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--output", required=True)
     parser.add_argument("--raw-archive-dir")
+    parser.add_argument("--capture-strategy-shares", action="store_true")
+    parser.add_argument("--expected-shares-date")
+    parser.add_argument("--expected-shares-btc", type=float)
     parser.add_argument("--mstr-source", choices=("LEDGER", "SEC"), default="LEDGER")
 
     parser.add_argument(
@@ -1520,6 +1643,17 @@ def _parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = _parser().parse_args()
+
+    if args.capture_strategy_shares:
+        if args.expected_shares_date is None or args.expected_shares_btc is None:
+            raise ValueError("Capture requires explicit SEC anchor date and BTC")
+        proof = capture_strategy_shares_archive(
+            Path(args.raw_archive_dir) if args.raw_archive_dir else Path(args.output).parent / "raw",
+            expected_date=args.expected_shares_date, expected_btc=args.expected_shares_btc)
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(proof, ensure_ascii=False, indent=2), encoding="utf-8")
+        return 0 if proof["state"] == "RESEARCH_AVAILABLE" else 2
 
     proof = build_live_issuer_ratio_proof(
         user_agent=args.user_agent,
