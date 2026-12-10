@@ -73,28 +73,45 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
             if previous.get("issuer_id") != issuer or not isinstance(previous.get("fields"),dict):
                 raise ValueError("ISSUER_SOURCE_VERSION_HISTORY_INVALID")
             prior = previous["fields"]
+            prior_quarantines = previous.get("quarantines", {})
+            if not isinstance(prior_quarantines, dict):
+                raise ValueError("ISSUER_SOURCE_QUARANTINE_HISTORY_INVALID")
+            quarantines = deepcopy(prior_quarantines)
             data = supplied.get(asset)
-            needs_guard = (archive is not None or bool(prior) or official_claim(data)
+            needs_guard = (archive is not None or bool(prior) or bool(prior_quarantines) or official_claim(data)
                 or require_archive)
             if not needs_guard:
                 continue
-            candidates = {}
+            candidates, rejected = {}, {}
             for record in records(verified.get(asset, {})):
-                if not isinstance(record,dict) or record.get("asset_id") not in (None,asset) or record.get("field_conflicts"):
+                if not isinstance(record,dict) or record.get("asset_id") not in (None,asset):
                     continue
-                if not source_qualified(record, issuer):
+                # Establish archive identity and audit visibility independently of
+                # current quality. Never let an unrelated or future fact move a
+                # watermark. An observed but unqualified newer fact is negative
+                # evidence, not a reason to silently choose an older value.
+                if validate_pit_replay(record, issuer_id=issuer, replay_at=as_of_ms,
+                                       mode="AUDIT_REPLAY")["state"] != "AVAILABLE":
                     continue
                 proof = record.get("source_evidence") or {}
                 digest = proof.get("raw_sha256")
                 if not digest or digest != raw_hash(record): continue
+                conflicts = record.get("field_conflicts")
+                qualified = source_qualified(record, issuer) and not conflicts
                 for field in fields:
                     value = source_value(record,field)
                     if type(value) not in (int,float) or not math.isfinite(value) or value<0: continue
                     if field in {"btc_holdings","diluted_shares"} and value<=0: continue
-                    candidates.setdefault(field,[]).append(dict(value=value,
+                    item = dict(value=value,
                         effective_time=record["effective_time"], disclosure_time=record["disclosure_time"],
                         first_seen_time=record["first_seen_time"], retrieval_time=record["retrieval_time"],
-                        source_ref=record["source_ref"], raw_sha256=digest, accession=proof.get("accession")))
+                        source_ref=record["source_ref"], raw_sha256=digest, accession=proof.get("accession"))
+                    if not qualified:
+                        rejected.setdefault(field, []).append(dict(**item,
+                            reason="ISSUER_NEWER_SOURCE_CONFLICT_UNRESOLVED" if conflicts else
+                                   "ISSUER_NEWER_SOURCE_NOT_QUALIFIED"))
+                    else:
+                        candidates.setdefault(field,[]).append(item)
             incoming = {field_name(k) for r in records(data or {}) if isinstance(r,dict)
                 for k in set(r) | set(r.get("reported_fields") or {}) if field_name(k) in fields}
             valuation_attempt = (valuations or {}).get(asset) or {}
@@ -103,12 +120,36 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
             # Prior field versions are included even when a new archive omits them.
             # Missing inputs never cause the cached value to become current.
             blocked, updated = {}, deepcopy(prior)
-            for field in sorted(incoming | set(candidates) | set(prior)):
+            for field in sorted(incoming | set(candidates) | set(prior) | set(rejected) | set(quarantines)):
                 rows = candidates.get(field,[])
+                at = max((r["effective_time"] for r in rows), default=0)
+                old = prior.get(field)
+                # Keep a separate negative-evidence watermark. A later incomplete
+                # archive cannot erase it. Do not persist the rejected value as a
+                # qualified fact. Same-date recovery needs explicit correction
+                # lineage (not implemented here); a strictly newer qualified
+                # observation may supersede it.
+                for item in rejected.get(field, []):
+                    if item["effective_time"] < max(at, (old or {}).get("effective_time", 0)):
+                        continue
+                    candidate = {k: item[k] for k in ("effective_time", "source_ref", "raw_sha256",
+                        "accession", "disclosure_time", "first_seen_time", "retrieval_time", "reason")}
+                    existing = quarantines.get(field)
+                    if existing is None or (candidate["effective_time"], candidate["reason"], candidate["raw_sha256"]) > (
+                            existing["effective_time"], existing["reason"], existing["raw_sha256"]):
+                        quarantines[field] = candidate
+                quarantine = quarantines.get(field)
+                if quarantine:
+                    if at <= quarantine["effective_time"]:
+                        blocked[field] = quarantine["reason"]
+                        continue
+                    if old and at < old["effective_time"]:
+                        blocked[field] = "ISSUER_SOURCE_REGRESSION_BLOCKED"
+                        continue
+                    # Clear only after latest qualified rows are checked below.
                 if not rows:
                     blocked[field] = "ISSUER_SOURCE_NOT_ARCHIVE_VERIFIED"
                     continue
-                at = max(r["effective_time"] for r in rows)
                 latest = [r for r in rows if r["effective_time"]==at]
                 old = prior.get(field)
                 if old and at < old["effective_time"]:
@@ -123,8 +164,11 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
                         conflicting_sources=sorted({r["raw_sha256"] for r in latest}
                             | set((old or {}).get("conflicting_sources",[]))
                             | ({old["raw_sha256"]} if old and old["effective_time"] == at else set())))
-                elif not old or at>old["effective_time"]:
-                    updated[field] = max(latest,key=lambda r:(r["disclosure_time"],r["raw_sha256"]))
+                else:
+                    if not old or at>old["effective_time"]:
+                        updated[field] = max(latest,key=lambda r:(r["disclosure_time"],r["raw_sha256"]))
+                    if quarantine and at > quarantine["effective_time"]:
+                        quarantines.pop(field, None)
             source_blocked = dict(blocked)
             if data is not None:
                 for field in fields:
@@ -143,11 +187,14 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
                 version_validated_at_ms=previous.get("validated_at_ms"),
                 source_blockers=deepcopy((data or {}).get("source_binding",{}).get("blockers",[])),
                 watermarks={k:{f:v.get(f) for f in ("effective_time","raw_sha256","accession","conflicted")}
-                    for k,v in updated.items()})
-            if updated != prior:
-                payload = dict(issuer_id=issuer,fields=updated,validated_at_ms=int(time.time()*1000))
+                    for k,v in updated.items()},
+                quarantine_watermarks=deepcopy(quarantines))
+            if updated != prior or quarantines != prior_quarantines:
+                payload = dict(issuer_id=issuer,fields=updated,quarantines=quarantines,
+                    version_sequence=previous.get("version_sequence", 0)+1,
+                    validated_at_ms=int(time.time()*1000))
                 reports[asset]["version_validated_at_ms"]=payload["validated_at_ms"]
-                digest = hashlib.sha256(json.dumps(updated,sort_keys=True).encode()).hexdigest()
+                digest = hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
                 pending.append((kind+":"+digest,kind,payload))
             if blocked and data is not None:
                 history = deepcopy(records(data))
@@ -172,13 +219,17 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
                     digest=raw_hash(proof)
                     if proof.get("asset_id")!=asset or proof.get("issuer_id")!=issuer or proof.get("value")!=row.get(field):
                         return False
-                    matches=any(r["value"]==row.get(field) and r["effective_time"]==proof.get("effective_time")
-                        and r["raw_sha256"]==digest for r in candidates.get(field,[])) and field not in source_blocked
+                    matches=any(r["value"]==row.get(field) and r["raw_sha256"]==digest
+                        and all(r[k]==proof.get(k) for k in ("effective_time","disclosure_time",
+                            "first_seen_time","retrieval_time","source_ref"))
+                        for r in candidates.get(field,[])) and field not in source_blocked
                     if field=="diluted_shares":
                         matches = matches and any(r.get("dilution_scope") and r.get("coverage_state")=="COMPLETE"
                             and r.get("dilution_scope")==proof.get("dilution_scope")
                             and r.get("basis_ref")==proof.get("basis_ref")
-                            and r.get("issuer_id")==issuer and r.get("effective_time")==proof.get("effective_time")
+                            and r.get("issuer_id")==issuer
+                            and all(r.get(k)==proof.get(k) for k in ("effective_time","disclosure_time",
+                                "first_seen_time","retrieval_time","source_ref"))
                             and r.get("diluted_shares")==row.get(field) and raw_hash(r)==digest
                             and source_qualified(r, issuer)
                             for r in verified.get(asset,{}).get("asset_history",[]))
@@ -197,7 +248,8 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
                         and row.get("asset_id") in (None,asset)
                         and source_qualified(row, issuer)
                         and any(all(row.get(k)==verified_row.get(k) for k in (
-                            "effective_time","btc_holdings","diluted_shares","basis_ref","dilution_scope","coverage_state","share_settlement_scope"))
+                            "effective_time","disclosure_time","first_seen_time","retrieval_time","source_ref",
+                            "btc_holdings","diluted_shares","basis_ref","dilution_scope","coverage_state","share_settlement_scope"))
                             and raw_hash(row)==raw_hash(verified_row) and raw_hash(row) is not None
                             and source_qualified(verified_row, issuer)
                             for verified_row in verified.get(asset,{}).get("asset_history",[])))
