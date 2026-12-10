@@ -1,4 +1,4 @@
-name: CRT retained SEC archive replay (diagnostic only)
+name: CRT ASST intervening SEC scope review (diagnostic only)
 on:
   push:
     branches: [diagnostic/sec-originals-20261210]
@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  replay:
+  scope:
     if: github.ref == 'refs/heads/diagnostic/sec-originals-20261210'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -25,46 +25,56 @@ jobs:
           run-id: 48488600729
           github-token: ${{ github.token }}
           path: retained
-      - name: Replay exact retained bytes through repaired source parser
+      - name: Retrieve only missing intervening ASST issuer filings
         env:
           PYTHONPATH: radar/src
         run: |
           python - <<'PY'
-          import hashlib, json, time
+          import ast, hashlib, json, time
           from pathlib import Path
-          from crt_radar.issuer_ratio_market_health_source import build_archived_issuer_ct_inputs
-          root = Path('retained')
-          manifest=json.loads((root/'sec-disclosures/manifest.json').read_text())
-          for row in manifest:
-              raw=(root/'sec-disclosures'/f"{row['asset']}-{row['accession']}.html").read_bytes()
-              assert hashlib.sha256(raw).hexdigest()==row['raw_sha256']
-              idx=(root/'sec-disclosures'/f"{row['asset']}-submissions.json").read_bytes()
-              assert hashlib.sha256(idx).hexdigest()==row['issuer_index_raw_sha256']
-          # Reuse original capture cutoff; do not replace historical retrieval times.
-          cutoff=max(r['retrieved_at_ms'] for r in manifest)
-          parsed=build_archived_issuer_ct_inputs(root,as_of_ms=cutoff)
-          claims={'REPORTED_AFDS_PAIR_RESEARCH_ONLY','REPORTED_SETTLED_BTC_NOT_SYNCHRONIZED_ADSO','REPORTED_CAPITAL_STRUCTURE_SNAPSHOT'}
-          result={'qualification':'RESEARCH_ONLY','formal_mnav':'BLOCKED','source_commit':'f640b30a8f19e4b00a07c0268f8571d52d8046ca',
-                  'archive_cutoff_ms':cutoff,'manifest_documents':len(manifest),'asset_rows':{},'observations':{},'blockers':{}}
-          for a, v in parsed.items():
-              result['asset_rows'][a]=v['asset_history']
-              result['observations'][a]=[r for r in v['source_binding']['observations'] if r.get('claim') in claims]
-              result['blockers'][a]=v['source_binding']['blockers']
-          Path('replay').mkdir()
-          Path('replay/replay-index.json').write_text(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False))
-          Path('replay/parsed.json').write_text(json.dumps(parsed,ensure_ascii=False,indent=2,allow_nan=False))
-          print(json.dumps(result,ensure_ascii=False,allow_nan=False))
-          # Fail if the actual repaired source cannot parse the captured amendment.
-          assert not any(b['claim']=='0001628280-26-077662' and b['code']=='SEC_DOCUMENT_CIK_MISMATCH'
-                         for b in result['blockers']['ASST'])
-          rows=[r for r in result['observations']['ASST'] if r.get('claim')=='REPORTED_SETTLED_BTC_NOT_SYNCHRONIZED_ADSO']
-          assert len(rows)==1 and rows[0]['btc_holdings']==44210.2 and 'diluted_shares' not in rows[0]
-          assert rows[0]['formal_valuation_state']=='BLOCKED'
+          from urllib.request import Request,urlopen
+          from crt_radar.issuer_ratio_market_health_source import _document_url,_accepted_ms,ASSETS,_plain
+          p=Path('retained/sec-disclosures')
+          manifest=json.loads((p/'manifest.json').read_text())
+          index=(p/'ASST-submissions.json').read_bytes()
+          anchor=next(r for r in manifest if r['asset']=='ASST')
+          assert hashlib.sha256(index).hexdigest()==anchor['issuer_index_raw_sha256']
+          d=json.loads(index); assert int(d['cik'])==1920406
+          recent=d['filings']['recent']
+          ua=next(ast.literal_eval(n.value) for n in ast.parse(Path('scripts/download_sec.py').read_text()).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='USER_AGENT' for t in n.targets))
+          existing={r['accession'] for r in manifest if r['asset']=='ASST'}
+          root=Path('scope-review');root.mkdir()
+          targets=[]
+          for i,a in enumerate(recent['accessionNumber']):
+              if recent['filingDate'][i]<'2026-11-06' or a in existing:continue
+              if recent['form'][i] not in ('8-K','8-K/A','424B3'):continue
+              targets.append((a,i))
+          result={'qualification':'RESEARCH_ONLY','formal_mnav':'BLOCKED','index_hash':anchor['issuer_index_raw_sha256'],'index_retrieved_at_ms':anchor['issuer_index_retrieved_at_ms'],'documents':[]}
+          for a,i in targets:
+              primary=recent['primaryDocument'][i]
+              url=_document_url(ASSETS['ASST']['cik'],a,primary)
+              row={'accession':a,'form':recent['form'][i],'date':recent['filingDate'][i],'accepted':recent['acceptanceDateTime'][i],'primary':primary,'url':url,'state':'BLOCKED'}
+              result['documents'].append(row)
+              try:
+                  time.sleep(.5)
+                  with urlopen(Request(url,headers={'User-Agent':ua,'Accept-Encoding':'identity','Accept':'text/html'}),timeout=20) as r:
+                      if r.status!=200 or r.geturl()!=url or 'html' not in r.headers.get('Content-Type','').lower():raise ValueError('INVALID_RESPONSE')
+                      raw=r.read(10_000_001)
+                  if not 0<len(raw)<=10_000_000:raise ValueError('INVALID_SIZE')
+                  at=int(time.time()*1000)
+                  assert 0<_accepted_ms(row['accepted'])<=anchor['issuer_index_retrieved_at_ms']<=at
+                  path=root/f'ASST-{a}.html';path.write_bytes(raw)
+                  row.update(state='CAPTURED_RAW',raw_sha256=hashlib.sha256(raw).hexdigest(),retrieved_at_ms=at,bytes=len(raw),file=path.name)
+                  text=_plain(raw)
+                  (root/f'ASST-{a}.txt').write_text(text,encoding='utf-8')
+              except Exception as e:row.update(reason=type(e).__name__,http_status=getattr(e,'code',None))
+          (root/'scope-index.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+          print(json.dumps(result,ensure_ascii=False))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: crt-sec-originals-replay
-          path: replay/
-          if-no-files-found: warn
+          name: crt-asst-scope-review
+          path: scope-review/
+          if-no-files-found: error
           retention-days: 7
