@@ -1,4 +1,4 @@
-name: CRT ASST retained linked exhibit supplement (diagnostic only)
+name: CRT P0-C post-valuation SEC index coverage (diagnostic only)
 on:
   push:
     branches: [diagnostic/sec-originals-20261210]
@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  supplement:
+  coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -20,53 +20,64 @@ jobs:
           python-version: '3.13'
       - uses: actions/download-artifact@v4
         with:
-          name: crt-source-coverage-supplement
-          run-id: 48499067319
+          name: crt-sec-originals-once
+          run-id: 48488600729
           github-token: ${{ github.token }}
           path: retained
-      - name: Retrieve the eight inventoried ASST documents only
+      - name: Refresh only issuer indexes and compare new filings
         env:
           PYTHONPATH: radar/src
         run: |
           python - <<'PY'
-          import ast, hashlib, json, time, re
+          import ast,hashlib,json,time
           from pathlib import Path
+          from datetime import datetime
           from urllib.request import Request,urlopen
-          from urllib.parse import urlsplit
-          from crt_radar.issuer_ratio_market_health_source import _plain
+          from crt_radar.issuer_ratio_market_health_source import ASSETS,SEC_SUBMISSIONS,_accepted_ms
           ua=next(ast.literal_eval(n.value) for n in ast.parse(Path('scripts/download_sec.py').read_text()).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='USER_AGENT' for t in n.targets))
-          inv=json.loads(Path('retained/index.json').read_text())['asst_attachment_inventory']
-          root=Path('exhibits');root.mkdir()
-          result={'qualification':'RESEARCH_ONLY','formal_mnav':'BLOCKED','documents':[],'coverage_limit':'same-accession linked documents only; not full SEC filing index or IR coverage'}
-          for parent in inv:
-              acc=parent['accession']
-              for item in parent['linked_documents']:
-                  url=item['url'];u=urlsplit(url)
-                  assert u.scheme=='https' and u.hostname=='www.sec.gov' and u.path.startswith('/Archives/edgar/data/1920406/'+acc.replace('-','')+'/')
-                  row=dict(accession=acc,parent_sha256=parent['source_sha256'],source_url=url,label=item['label'],state='BLOCKED')
-                  result['documents'].append(row)
-                  try:
-                      time.sleep(.5)
-                      with urlopen(Request(url,headers={'User-Agent':ua,'Accept-Encoding':'identity','Accept':'text/html'}),timeout=20) as r:
-                          if r.status!=200 or r.geturl()!=url or 'html' not in r.headers.get('Content-Type','').lower():raise ValueError('UNEXPECTED_RESPONSE')
-                          raw=r.read(5_000_001)
-                      if not 0<len(raw)<=5_000_000:raise ValueError('INVALID_SIZE')
-                      name=acc+'-'+u.path.rsplit('/',1)[1]
-                      (root/name).write_bytes(raw)
-                      plain=_plain(raw)
-                      (root/(name+'.txt')).write_text(plain)
-                      row.update(state='CAPTURED_RAW',raw_sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw),retrieved_at_ms=int(time.time()*1000))
-                      pattern=r'(?i)performance stock unit|cash bonus|cash payment|cash incentive|shares of class a|shares of common stock|termination|terminated|target number|maximum number|equity incentive plan|diluted shares|share[s]? outstanding'
-                      hits=list(re.finditer(pattern,plain))
-                      row['extracts']=[plain[max(0,m.start()-75):m.end()+125] for m in hits[:8]]
-                  except Exception as e:row.update(reason=type(e).__name__,http_status=getattr(e,'code',None))
-          (root/'index.json').write_text(json.dumps(result,indent=2,ensure_ascii=False))
+          old=Path('retained/sec-disclosures')
+          manifest=json.loads((old/'manifest.json').read_text())
+          root=Path('coverage');root.mkdir()
+          cutoff=int(datetime.fromisoformat('2026-12-10T08:19:00+00:00').timestamp()*1000)
+          result=dict(valuation_cutoff_ms=cutoff,formal_mnav='BLOCKED',qualification='SEC_RECENT_INDEX_REVIEW_ONLY',issuers={})
+          for a in ('MSTR','ASST'):
+              cik=ASSETS[a]['cik'];url=f'{SEC_SUBMISSIONS}/CIK{cik}.json'
+              row=dict(state='BLOCKED',source_url=url)
+              result['issuers'][a]=row
+              try:
+                  prior=(old/(a+'-submissions.json')).read_bytes()
+                  anchor=next(r for r in manifest if r['asset']==a)
+                  assert hashlib.sha256(prior).hexdigest()==anchor['issuer_index_raw_sha256']
+                  oldidx=json.loads(prior)
+                  assert int(oldidx['cik'])==int(cik)
+                  known=set(oldidx['filings']['recent']['accessionNumber'])
+                  time.sleep(.5)
+                  with urlopen(Request(url,headers={'User-Agent':ua,'Accept-Encoding':'identity','Accept':'application/json'}),timeout=20) as r:
+                      if r.status!=200 or r.geturl()!=url or 'json' not in r.headers.get('Content-Type','').lower():raise ValueError('INVALID_RESPONSE')
+                      raw=r.read(10_000_001)
+                  retrieved=int(time.time()*1000)
+                  assert len(raw)>0 and len(raw)<=10_000_000 and retrieved>=cutoff
+                  j=json.loads(raw);assert int(j['cik'])==int(cik)
+                  data=j['filings']['recent']
+                  fields=('accessionNumber','acceptanceDateTime','form','primaryDocument')
+                  assert len({len(data[k]) for k in fields})==1
+                  new=[];window=[]
+                  start=int(datetime.fromisoformat(('2026-12-06' if a=='MSTR' else '2026-12-04')+'T00:00:00+00:00').timestamp()*1000)
+                  for acc,accepted,form,primary in zip(*(data[k] for k in fields)):
+                      at=_accepted_ms(accepted)
+                      item=dict(accession=acc,accepted=accepted,form=form,primary=primary,at_or_before_cutoff=at<=cutoff)
+                      if acc not in known:new.append(item)
+                      if start<=at<=cutoff:window.append(item)
+                  (root/(a+'-submissions.json')).write_bytes(raw)
+                  row.update(state='INDEX_CAPTURED',raw_sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw),retrieved_at_ms=retrieved,previous_index_sha256=anchor['issuer_index_raw_sha256'],new_since_previous=new,events_in_window=window,coverage_limit='SEC recent index only, not IR, exhibits, capture admission or event effects')
+              except Exception as e:row.update(reason=type(e).__name__,http_status=getattr(e,'code',None))
+          (root/'coverage-index.json').write_text(json.dumps(result,indent=2,ensure_ascii=False))
           print(json.dumps(result,ensure_ascii=False))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: crt-asst-linked-exhibits
-          path: exhibits/
+          name: crt-p0c-index-coverage
+          path: coverage/
           if-no-files-found: error
           retention-days: 7
