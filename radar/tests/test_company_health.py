@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import hashlib
+from unittest.mock import patch
 
 from crt_radar.company_health import build_health_dimensions, compact_health_dimensions
 from crt_radar.portfolio_allocation_context import build_common_equity_health, _health_tilt
@@ -55,6 +57,20 @@ def scenario(strive=False):
                     reissuer(child)
         reissuer(data)
     return data
+
+
+def archive_backed_scenarios():
+    """Synthetic archive parser output for integration tests only.
+
+    Raw byte parsing is tested in issuer source tests; this fixture exercises
+    the real daily runner/ObservationStore/guard/health wiring without network.
+    """
+    result = {"MSTR": scenario(), "ASST": scenario(True)}
+    for asset_id, data in result.items():
+        for row in data["asset_history"] + [data["burden_current"], data["burden_previous"]]:
+            digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+            row["source_evidence"] = {"raw_sha256": digest, "accession": "synthetic-test-only"}
+    return result
 
 
 def health(data, residual=-1):
@@ -472,10 +488,18 @@ class CompanyHealthTests(unittest.TestCase):
         fixture = daily_fixtures.DailyEvidenceRunnerTests()
         fixture.setUp()
         with tempfile.TemporaryDirectory() as folder:
-            p = run_daily_evidence(fixture.registry, observation_db=Path(folder)/"obs.db",
-                fetch_overrides=fixture.overrides, liquidation_aggregate_payload=fixture.aggregate(),
-                now_ms=daily_fixtures.NOW_MS, generated_at_ms=daily_fixtures.NOW_MS,
-                treasury_company_ct_inputs={"MSTR": scenario(), "ASST": scenario(True)})
+            args = dict(fetch_overrides=fixture.overrides, liquidation_aggregate_payload=fixture.aggregate(),
+                        now_ms=daily_fixtures.NOW_MS, generated_at_ms=daily_fixtures.NOW_MS)
+            blocked = run_daily_evidence(fixture.registry, observation_db=Path(folder)/"blocked.db",
+                treasury_company_ct_inputs={"MSTR": scenario(), "ASST": scenario(True)}, **args)
+            for a in ("MSTR", "ASST"):
+                self.assertEqual(blocked["common_equity_health"]["assets"][a]["company_health"]["dimensions"]
+                                 ["per_share_asset_engine"]["direction"], "BLOCKED")
+            with patch("crt_radar.issuer_ratio_market_health_source.build_archived_issuer_ct_inputs",
+                       return_value=archive_backed_scenarios()) as parser:
+                p = run_daily_evidence(fixture.registry, observation_db=Path(folder)/"obs.db",
+                    issuer_ct_archive=Path(folder)/"synthetic-archive", **args)
+                parser.assert_called_once()
         for a, direction in (("MSTR", "DETERIORATING"), ("ASST", "IMPROVING")):
             self.assertEqual(p["common_equity_health"]["assets"][a]["company_health"]["dimensions"]
                              ["per_share_asset_engine"]["direction"], direction)
