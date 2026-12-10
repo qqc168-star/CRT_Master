@@ -61,7 +61,7 @@ class GuardTests(unittest.TestCase):
     def test_repeat_dedup(self):
         self.run_guard(archive(300));old=self.history();self.run_guard(archive(300));self.assertEqual(self.history(),old)
     def test_wrong_issuer_and_future_rejected(self):
-        for change in ({'issuer_id':ISSUERS['MSTR']},{'retrieval_time':10001},{'quality_state':'STALE'},{'valid_until_ms':9999}):
+        for change in ({'issuer_id':ISSUERS['MSTR']},{'retrieval_time':10001},{'quality_state':'STALE'},{'quality_state':'INVALID'},{'valid_until_ms':9999},{'valid_until_ms':10000},{'valid_until_ms':True}):
             a=archive(300)
             for r in a['ASST']['asset_history']+[a['ASST']['burden_current']]+a['ASST']['source_binding']['observations']:r.update(change)
             ct,_,s=self.run_guard(a);self.assertEqual(s['ASST']['state'],'BLOCKED');self.assertIsNone(self.history());self.assertIsNone(ct['ASST']['asset_history'][0]['btc_holdings'])

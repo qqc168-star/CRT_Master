@@ -51,6 +51,20 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
         reported = record.get("reported_fields") or {}
         return reported.get("cash_and_cash_equivalents_usd", record.get(field)) if field == "usd_cash_usd" else reported.get(field, record.get(field))
 
+    def source_qualified(record, issuer):
+        # Historical PIT validity does not imply current source freshness.
+        # Explicit source expiry/quality restrictions cannot be overridden by
+        # a valid historical clock. Do not invent an expiry when none exists.
+        if not isinstance(record, dict) or record.get("quality_state") in (
+                "STALE", "BLOCKED", "PARTIAL", "INVALID"):
+            return False
+        if "valid_until_ms" in record and (
+                type(record["valid_until_ms"]) is not int
+                or as_of_ms >= record["valid_until_ms"]):
+            return False
+        return validate_pit_replay(record, issuer_id=issuer, replay_at=as_of_ms,
+                                   mode="AUDIT_REPLAY")["state"] == "AVAILABLE"
+
     store.conn.execute("BEGIN IMMEDIATE")
     try:
         for asset, issuer in ISSUERS.items():
@@ -68,7 +82,7 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
             for record in records(verified.get(asset, {})):
                 if not isinstance(record,dict) or record.get("asset_id") not in (None,asset) or record.get("field_conflicts"):
                     continue
-                if validate_pit_replay(record,issuer_id=issuer,replay_at=as_of_ms,mode="AUDIT_REPLAY")["state"] != "AVAILABLE":
+                if not source_qualified(record, issuer):
                     continue
                 proof = record.get("source_evidence") or {}
                 digest = proof.get("raw_sha256")
@@ -166,7 +180,7 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
                             and r.get("basis_ref")==proof.get("basis_ref")
                             and r.get("issuer_id")==issuer and r.get("effective_time")==proof.get("effective_time")
                             and r.get("diluted_shares")==row.get(field) and raw_hash(r)==digest
-                            and validate_pit_replay(r,issuer_id=issuer,replay_at=as_of_ms,mode="AUDIT_REPLAY")["state"]=="AVAILABLE"
+                            and source_qualified(r, issuer)
                             for r in verified.get(asset,{}).get("asset_history",[]))
                     return matches
                 val=valuations[asset]
@@ -181,11 +195,11 @@ def guard_company_source_versions(store, *, ct_inputs, valuation_inputs, archive
                 def qualified_history(row):
                     return (isinstance(row, dict) and row.get("issuer_id")==issuer
                         and row.get("asset_id") in (None,asset)
-                        and validate_pit_replay(row,issuer_id=issuer,replay_at=as_of_ms,mode="AUDIT_REPLAY")["state"]=="AVAILABLE"
+                        and source_qualified(row, issuer)
                         and any(all(row.get(k)==verified_row.get(k) for k in (
                             "effective_time","btc_holdings","diluted_shares","basis_ref","dilution_scope","coverage_state","share_settlement_scope"))
                             and raw_hash(row)==raw_hash(verified_row) and raw_hash(row) is not None
-                            and validate_pit_replay(verified_row,issuer_id=issuer,replay_at=as_of_ms,mode="AUDIT_REPLAY")["state"]=="AVAILABLE"
+                            and source_qualified(verified_row, issuer)
                             for verified_row in verified.get(asset,{}).get("asset_history",[])))
                 val["asset_history"] = [r for r in original_history if qualified_history(r)] if archive is not None else []
                 latest_asset = max((r["effective_time"] for r in val["asset_history"]), default=0)

@@ -60,10 +60,13 @@ class DailyCapitalSourceTests(unittest.TestCase):
             user_capital_intent=self.intent, decision_inputs=self.inputs, source_main_sha=MAIN, at_ms=NOW)
 
     def test_company_health_allocation_and_posture_share_one_daily_pack(self):
-        from tests.test_company_health import scenario
+        from tests.test_company_health import archive_backed_scenarios
         from tests.test_portfolio_allocation_context import inputs as allocation_inputs
-        self.prepare(treasury_company_ct_inputs={"MSTR": scenario(), "ASST": scenario(True)},
-                     portfolio_allocation_inputs=allocation_inputs())
+        with patch("crt_radar.issuer_ratio_market_health_source.build_archived_issuer_ct_inputs",
+                   return_value=archive_backed_scenarios()) as parser:
+            self.prepare(issuer_ct_archive=self.root/"synthetic-archive",
+                         portfolio_allocation_inputs=allocation_inputs())
+            parser.assert_called_once()
         self.assertIn("portfolio_allocation_context", self.pack)
         for asset, direction in (("MSTR", "DETERIORATING"), ("ASST", "IMPROVING")):
             self.assertEqual(self.pack["common_equity_health"]["assets"][asset]["company_health"]
