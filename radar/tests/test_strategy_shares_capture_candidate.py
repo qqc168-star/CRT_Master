@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from crt_radar.issuer_ratio_market_health_source import (
     capture_strategy_shares_archive, _reported_strive_settled_btc,
+    _reported_strive_all_dilutive_scope,
     STRATEGY_SHARES_URLS, STRATEGY_NOTES_URL,
 )
 
@@ -67,3 +68,11 @@ class StrategyCaptureCandidateTests(unittest.TestCase):
         self.assertEqual(row["formal_valuation_state"], "BLOCKED")
         self.assertIsNone(_reported_strive_settled_btc(text.replace("settled", "will settle"), disclosed=1796688000000))
         self.assertIsNone(_reported_strive_settled_btc(text, disclosed=1))
+
+    def test_new_scope_footnote_without_following_number(self):
+        scope = ("Effective Common Shares Outstanding plus shares underlying all potentially "
+                 "dilutive securities, including options and unvested employee stock awards")
+        text = "(4) Assumed Fully Diluted Shares Outstanding represents " + scope + ". In addition to the purchase"
+        self.assertEqual(_reported_strive_all_dilutive_scope(text), scope)
+        self.assertIsNone(_reported_strive_all_dilutive_scope("Assumed Fully Diluted Shares Outstanding represents other shares."))
+        self.assertIsNone(_reported_strive_all_dilutive_scope(text + " " + text))

@@ -328,6 +328,15 @@ def capture_strategy_shares_archive(
     return result
 
 
+def _reported_strive_all_dilutive_scope(text: str) -> str | None:
+    """Recognize current issuer wording without assuming warrant completeness."""
+    pattern = (r"Assumed Fully Diluted Shares Outstanding represents "
+               r"(Effective Common Shares Outstanding plus shares underlying "
+               r"all potentially dilutive securities, including options and unvested employee stock awards)\.")
+    matches = list(re.finditer(pattern, text, re.I))
+    return matches[0].group(1) if len(matches) == 1 else None
+
+
 def _reported_strive_settled_btc(text: str, *, disclosed: int) -> dict | None:
     """Recognize an explicit completed settlement, never a projected purchase."""
     if not re.search(r"Amendment No\.\s*\d+ on Form 8-K/A", text, re.I):
@@ -1440,13 +1449,14 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
             elif states:
                 # New disclosure wording does not prove scope COMPLETE.
                 # Preserve the reported pair rather than discard it or promote it.
-                if basis_text and "all potentially dilutive securities" in basis_text.group(1):
+                reported_scope = _reported_strive_all_dilutive_scope(text)
+                if reported_scope:
                     for state in states:
                         out["source_binding"]["observations"].append(dict(
                             **meta(state["effective_at_ms"], "ASST_AFDS_REPORTED_SCOPE_UNPROVEN:" + digest),
                             claim="REPORTED_AFDS_PAIR_RESEARCH_ONLY",
                             btc_holdings=state["btc_holdings"], diluted_shares=state["diluted_shares"],
-                            dilution_scope=basis_text.group(1), coverage_state="PARTIAL",
+                            dilution_scope=reported_scope, coverage_state="PARTIAL",
                             formal_valuation_state="BLOCKED", active_for_calculation=False))
                 block(asset, "asset_history", "AFDS_BASIS_UNVERIFIED")
             rate = re.search(r"rate per annum on the Company[’']s SATA Stock at ([\d.]+)%, effective for periods commencing on or after (" + DATE_RE + r")", text, re.I)
