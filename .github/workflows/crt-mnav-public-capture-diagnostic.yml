@@ -1,0 +1,141 @@
+name: CRT mNAV public capture diagnostic (repair branch only)
+on:
+  push:
+    branches:
+      - fix/mnav-point-in-time-candidate-20261210
+    paths:
+      - '.github/workflows/crt-mnav-public-capture-diagnostic.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-capture:
+    if: github.ref == 'refs/heads/fix/mnav-point-in-time-candidate-20261210'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: radar
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Capture and retain public source bytes (no formal promotion)
+        env:
+          PYTHONPATH: src
+          CRT_SEC_USER_AGENT: ${{ vars.CRT_SEC_USER_AGENT || vars.SEC_USER_AGENT }}
+        run: |
+          mkdir -p diagnostic/mnav
+          python - <<'PY'
+          import hashlib, json, os, time
+          from pathlib import Path
+          from crt_radar.issuer_ratio_market_health_source import (
+              capture_strategy_shares_archive, build_archived_issuer_ct_inputs,
+              _request, _document_url, _accepted_ms, ASSETS, SEC_SUBMISSIONS,
+          )
+          root = Path("diagnostic/mnav")
+          sec = root / "sec-disclosures"
+          sec.mkdir()
+          result = {"state": "PUBLIC_DIAGNOSTIC_ONLY", "formal_valuation_state": "BLOCKED",
+                    "action_output": "NONE", "sources": {}, "coverage_state": "PARTIAL"}
+          def save(path, value):
+              with path.open("x", encoding="utf-8") as handle:
+                  json.dump(value, handle, ensure_ascii=False, allow_nan=False, indent=2)
+          def blocked(exc):
+              # Never log the SEC contact identity or request headers.
+              return {"state": "BLOCKED", "reason": type(exc).__name__,
+                      "http_status": getattr(exc, "code", None)}
+          try:
+              shares = capture_strategy_shares_archive(root, expected_date="2026-12-06", expected_btc=853000)
+              save(root / "strategy-shares-result.json", shares)
+              result["sources"]["strategy_shares"] = {
+                  "state": shares["state"], "reason": shares["reason"],
+                  "current": shares.get("current"), "observations": [
+                      {"source_url": r["source_url"], "sha256": r["sha256"],
+                       "current": r["current"]} for r in shares.get("observations", [])]}
+          except Exception as exc:
+              result["sources"]["strategy_shares"] = blocked(exc)
+          ua = os.environ.get("CRT_SEC_USER_AGENT", "")
+          targets = {
+              "MSTR": {"0001193125-26-488929": "mstr-20261207.htm"},
+              "ASST": {"0001628280-26-077537": "asst-20261207.htm",
+                       "0001628280-26-077662": "asst-20261207.htm",
+                       "0001628280-26-071332": "asst-20260930.htm"},
+          }
+          manifest = []
+          for asset, expected in targets.items():
+              receipt = {"state": "BLOCKED", "documents": [], "later_filings": []}
+              result["sources"][asset] = receipt
+              if "@" not in ua:
+                  receipt["reason"] = "SEC_CONTACT_IDENTITY_NOT_CONFIGURED"
+                  continue
+              try:
+                  cik = ASSETS[asset]["cik"]
+                  raw_index = _request(f"{SEC_SUBMISSIONS}/CIK{cik}.json", ua)
+                  retrieved = int(time.time()*1000)
+                  index_hash = hashlib.sha256(raw_index).hexdigest()
+                  (sec / f"{asset}-submissions.json").write_bytes(raw_index)
+                  payload = json.loads(raw_index)
+                  if int(payload["cik"]) != int(cik):
+                      raise ValueError("SEC_INDEX_ISSUER_MISMATCH")
+                  recent = payload["filings"]["recent"]
+                  mapping = {a: i for i, a in enumerate(recent["accessionNumber"])}
+                  receipt["index"] = {"sha256": index_hash, "retrieved_at_ms": retrieved,
+                                      "cik": cik, "coverage": "RECENT_INDEX_ONLY"}
+                  receipt["later_filings"] = [
+                      {"accession": a, "form": recent["form"][i],
+                       "accepted": recent["acceptanceDateTime"][i],
+                       "primary": recent["primaryDocument"][i]}
+                      for a, i in mapping.items()
+                      if recent["filingDate"][i] >= "2026-12-07" and a not in expected]
+                  for accession, primary in expected.items():
+                      doc = {"accession": accession, "state": "BLOCKED"}
+                      receipt["documents"].append(doc)
+                      try:
+                          i = mapping[accession]
+                          if recent["primaryDocument"][i] != primary:
+                              raise ValueError("SEC_PRIMARY_MISMATCH")
+                          accepted = recent["acceptanceDateTime"][i]
+                          url = _document_url(cik, accession, primary)
+                          raw = _request(url, ua)
+                          at = int(time.time()*1000)
+                          if not 0 < _accepted_ms(accepted) <= at or not raw:
+                              raise ValueError("SEC_CAPTURE_CLOCK_OR_BYTES_INVALID")
+                          digest = hashlib.sha256(raw).hexdigest()
+                          (sec / f"{asset}-{accession}.html").write_bytes(raw)
+                          row = dict(asset=asset, accession=accession, primary=primary,
+                                     source_url=url, accepted=accepted, retrieved_at_ms=at,
+                                     raw_sha256=digest, issuer_index_raw_sha256=index_hash,
+                                     issuer_index_retrieved_at_ms=retrieved)
+                          manifest.append(row)
+                          doc.update(state="CAPTURED_RAW", raw_sha256=digest, bytes=len(raw),
+                                     retrieved_at_ms=at, accepted=accepted, source_url=url)
+                      except Exception as exc:
+                          doc.update(blocked(exc))
+                  receipt["state"] = ("TARGET_BYTES_CAPTURED" if all(
+                      d["state"] == "CAPTURED_RAW" for d in receipt["documents"])
+                      else "PARTIAL")
+              except Exception as exc:
+                  receipt.update(blocked(exc))
+          save(sec / "manifest.json", manifest)
+          try:
+              parsed = build_archived_issuer_ct_inputs(root, as_of_ms=int(time.time()*1000))
+              save(root / "parsed-research.json", parsed)
+              result["archive_replay"] = {"state": "REPLAYED_RESEARCH_ONLY",
+                  "blockers": {a: x["source_binding"]["blockers"] for a,x in parsed.items()}}
+          except Exception as exc:
+              result["archive_replay"] = blocked(exc)
+          save(root / "capture-index.json", result)
+          print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+          PY
+      - name: Retain public original capture and diagnostic index
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crt-mnav-public-capture
+          path: radar/diagnostic/mnav/
+          if-no-files-found: error
+          retention-days: 3
