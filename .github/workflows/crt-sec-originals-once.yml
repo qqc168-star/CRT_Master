@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: f640b30a8f19e4b00a07c0268f8571d52d8046ca
+          ref: 1cc56bfc3c72e4121f8e069bf758807b038cd45f
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -76,7 +76,7 @@ jobs:
           a=fixture();out=build(**a)
           v=validate_diluted_mnav_evidence(out,as_of_ms=a['as_of_ms'],asset_id='MSTR')
           rows.append(dict(case='I01_candidate_cannot_pass_old_formal_validator',expected='BLOCKED',actual=v['state'],pass_check=v['state']=='BLOCKED',reason=v['reason']))
-          result=dict(source_commit='f640b30a8f19e4b00a07c0268f8571d52d8046ca',scope='synthetic adversarial review; not independent human review; no promotion',cases=rows,total=len(rows),passed=sum(r['pass_check'] for r in rows),failed=sum(not r['pass_check'] for r in rows),formal='BLOCKED')
+          result=dict(source_commit='1cc56bfc3c72e4121f8e069bf758807b038cd45f',scope='synthetic adversarial review; not independent human review; no promotion',cases=rows,total=len(rows),passed=sum(r['pass_check'] for r in rows),failed=sum(not r['pass_check'] for r in rows),formal='BLOCKED')
           Path('redteam').mkdir()
           Path('redteam/result.json').write_text(json.dumps(result,indent=2,ensure_ascii=False))
           print(json.dumps(result,ensure_ascii=False))
