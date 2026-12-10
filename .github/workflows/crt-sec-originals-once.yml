@@ -1,90 +1,63 @@
-name: CRT mNAV adversarial review (diagnostic only)
+name: CRT retained issuer selection replay (diagnostic only)
 on:
   push:
     branches: [diagnostic/sec-originals-20261210]
     paths: ['.github/workflows/crt-sec-originals-once.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
-  review:
+  replay:
     if: github.ref == 'refs/heads/diagnostic/sec-originals-20261210'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ae3f037ee977dc8eb49ac526af221b84ad472345
+          ref: 5690765e6ea194b7589f808feb76269f6f5c1deb
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: Exercise exact candidate and E04 guard on adversarial synthetic cases
+      - uses: actions/download-artifact@v4
+        with:
+          name: crt-sec-originals-once
+          run-id: 48488600729
+          github-token: ${{ github.token }}
+          path: retained
+      - name: Reparse exact archive at two decision cutoffs
         env:
-          PYTHONPATH: radar/src:radar/tests
+          PYTHONPATH: radar/src
         run: |
           python - <<'PY'
-          import json
+          import hashlib,json
+          from datetime import datetime
           from pathlib import Path
-          from copy import deepcopy
-          from test_disclosed_mnav_candidate import fixture
-          from test_e04_issuer_source_guard import GuardTests, archive, row
-          from crt_radar.diluted_equity_mnav import build_disclosed_mnav_candidate as build, validate_diluted_mnav_evidence, SEMANTIC_REF, build_diluted_equity_mnav
-          rows=[]
-          def candidate(name, mutate, expected, note):
-              a=fixture(); mutate(a); r=build(**a)
-              rows.append(dict(case=name,expected=expected,actual=r['state'],reason=r['reason'],pass_check=r['state']==expected,formal=r['formal_action_critical_state'],note=note))
-          candidate('C01_positive_normalized_fixture',lambda a:None,'RESEARCH_AVAILABLE','Existing shape-only research fixture; not authentication.')
-          candidate('C02_late_issuer_visibility',lambda a:a['input_evidence']['btc_holdings'].update(disclosure_time=1001,first_seen_time=1001,retrieval_time=1001),'BLOCKED','No backfill.')
-          candidate('C03_market_retrieval_after_t_before_d',lambda a:a['input_evidence']['btc_price_usd'].update(disclosure_time=1001,first_seen_time=1001,retrieval_time=1001),'RESEARCH_AVAILABLE','Completed bar can arrive after t.')
-          candidate('C04_wrong_end',lambda a:a['input_evidence']['btc_price_usd'].update(effective_time=999),'BLOCKED','Different end.')
-          candidate('C05_different_interval_start',lambda a:(a['input_evidence']['equity_price_usd'].update(interval_start_ms=940),a['input_evidence']['btc_price_usd'].update(interval_start_ms=700)),'BLOCKED','Same end, different interval.')
-          candidate('C06_wrong_share_basis',lambda a:a['input_evidence']['diluted_shares'].update(dilution_scope='FDSO in-the-money only'),'BLOCKED','Arbitrary scope label not approved ADSO.')
-          candidate('C07_unknown_publication_native_date',lambda a:a['input_evidence']['diluted_shares'].update(disclosure_time=None,effective_precision='DATE',effective_date='2026-12-06'),'RESEARCH_AVAILABLE','Representation support required only once independently verified; synthetic native-date field shape test.')
-          candidate('C08_missing_scan',lambda a:a.update(issuer_selection=None),'BLOCKED','Required scan.')
-          candidate('C09_self_signed_scan_no_events',lambda a:a['issuer_selection'].update(source_ref='unverified:self-signed',raw_sha256='0'*64,events=[]),'BLOCKED','Must not be accepted for promotion; candidate deliberately only validates shape.')
-          candidate('C10_scan_explicit_conflict',lambda a:a['issuer_selection'].update(unresolved_conflicts=['newer disclosure']),'BLOCKED','A complete label cannot override known conflict.')
-          candidate('C11_market_adjustment_mismatch',lambda a:(a['input_evidence']['equity_price_usd'].update(adjustment_basis='SPLIT_ADJUSTED'),a['input_evidence']['btc_price_usd'].update(adjustment_basis='UNKNOWN')),'BLOCKED','Unverified price basis must not be promoted.')
-          candidate('C12_wrong_currency',lambda a:a['input_evidence']['equity_price_usd'].update(currency='EUR'),'BLOCKED','USD required.')
-          candidate('C13_scan_selected_fact_mismatch',lambda a:a['issuer_selection']['selected_facts']['btc_holdings'].update(value=101),'BLOCKED','Mismatch.')
-          candidate('C14_market_price_after_d',lambda a:a['input_evidence']['equity_price_usd'].update(retrieval_time=1002),'BLOCKED','No data from after decision.')
-          candidate('C15_post_cutoff_event_explicit',lambda a:a['issuer_selection'].update(unresolved_relevant_pre_t_events=['late correction']),'BLOCKED','Known relevant pre-t event not locally visible.')
-          def guardcase(name, fn, expected, note):
-              g=GuardTests('test_repeat_dedup');g.setUp()
-              try: actual,details=fn(g)
-              finally: g.doCleanups()
-              rows.append(dict(case=name,expected=expected,actual=actual,pass_check=actual==expected,note=note,details=details))
-          def stale_new(g):
-              a=archive(300)
-              a['ASST']['source_binding']['observations'].append(row('ASST',400,btc=150,quality_state='STALE'))
-              ct,_,s=g.run_guard(a)
-              return s['ASST']['state'],dict(blocked=s['ASST']['blocked_fields'],retained_btc=ct['ASST']['asset_history'][0]['btc_holdings'])
-          def conflict_new(g):
-              a=archive(300)
-              a['ASST']['source_binding']['observations'].append(row('ASST',400,btc=150,field_conflicts=['btc_holdings']))
-              ct,_,s=g.run_guard(a)
-              return s['ASST']['state'],dict(blocked=s['ASST']['blocked_fields'],retained_btc=ct['ASST']['asset_history'][0]['btc_holdings'])
-          def clock_forgery(g):
-              a=archive(300);r=a['ASST']['asset_history'][0]
-              for q in a['ASST']['asset_history']+[a['ASST']['burden_current']]+a['ASST']['source_binding']['observations']:
-                  q.update(disclosure_time=400,first_seen_time=500,retrieval_time=600)
-              v=dict(asset_id='ASST',effective_time=300,btc_holdings=r['btc_holdings'],diluted_shares=r['diluted_shares'],input_evidence={f:{**r,'value':r[f], 'disclosure_time':300,'first_seen_time':300,'retrieval_time':300} for f in ('btc_holdings','diluted_shares')})
-              _,val,_=g.run_guard(a,val={'ASST':{'mnav_history':[v]}})
-              return ('RETAINED' if val['ASST']['mnav_history'] else 'REJECTED'),dict(archive_retrieval=600,claimed_retrieval=300)
-          guardcase('G01_new_stale_fact_old_valid',stale_new,'BLOCKED','Newer stale source must not silently fall back to old current value.')
-          guardcase('G02_new_conflicted_fact_old_valid',conflict_new,'BLOCKED','Unresolved newer field conflict must block.')
-          guardcase('G03_forged_component_clocks',clock_forgery,'REJECTED','Matching hash/value/effective time alone cannot establish original visibility clocks.')
-          a=fixture();out=build(**a)
-          v=validate_diluted_mnav_evidence(out,as_of_ms=a['as_of_ms'],asset_id='MSTR')
-          rows.append(dict(case='I01_candidate_cannot_pass_old_formal_validator',expected='BLOCKED',actual=v['state'],pass_check=v['state']=='BLOCKED',reason=v['reason']))
-          result=dict(source_commit='ae3f037ee977dc8eb49ac526af221b84ad472345',scope='synthetic adversarial review; not independent human review; no promotion',cases=rows,total=len(rows),passed=sum(r['pass_check'] for r in rows),failed=sum(not r['pass_check'] for r in rows),formal='BLOCKED')
-          Path('redteam').mkdir()
-          Path('redteam/result.json').write_text(json.dumps(result,indent=2,ensure_ascii=False))
-          print(json.dumps(result,ensure_ascii=False))
+          from crt_radar.issuer_disclosed_selection import build_disclosed_archive_selection
+          root=Path('retained');manifest=json.loads((root/'sec-disclosures/manifest.json').read_text())
+          for row in manifest:
+              raw=(root/'sec-disclosures'/f"{row['asset']}-{row['accession']}.html").read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==row['raw_sha256']
+          d=max(r['retrieved_at_ms'] for r in manifest)
+          t=int(datetime.fromisoformat('2026-12-09T21:00:00+00:00').timestamp()*1000)
+          historical=build_disclosed_archive_selection(root,valuation_ms=t,decision_ms=d)
+          current=build_disclosed_archive_selection(root,valuation_ms=d,decision_ms=d)
+          assert historical['formal_mnav_state']==current['formal_mnav_state']=='BLOCKED'
+          assert not historical['issuers']['ASST']['selected_facts']
+          a=current['issuers']['ASST']
+          assert a['selected_facts']['btc_holdings']['value']==44210.2
+          assert a['selected_facts']['diluted_shares']['value']==130567252
+          assert a['sec_coverage']['coverage_state']=='BLOCKED'
+          assert not current['issuers']['MSTR']['selected_facts']
+          result={'source_commit':'5690765e6ea194b7589f808feb76269f6f5c1deb','historical':historical,'current':current,'new_SEC_requests':0}
+          Path('selection').mkdir()
+          Path('selection/result.json').write_text(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+          print(json.dumps(result,ensure_ascii=False,allow_nan=False))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: crt-mnav-redteam-adversarial
-          path: redteam/
+          name: crt-disclosed-selection-replay
+          path: selection/
           if-no-files-found: error
           retention-days: 7
