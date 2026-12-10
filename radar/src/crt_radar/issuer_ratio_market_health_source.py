@@ -1330,8 +1330,13 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 if (not isinstance(index_payload, dict) or not isinstance(index_payload.get("filings"), dict)
                         or not isinstance(index_payload["filings"].get("recent"), dict)):
                     raise ValueError("SEC_ISSUER_INDEX_SCHEMA_INVALID")
+                # Identity binding is not the announcement notification filter.
+                # Accept amendments to 8-K for retained archive verification;
+                # still require the exact CIK, accession, URL and acceptance.
+                # Do not modify the announcement registry or its event policy.
+                archive_forms = list(dict.fromkeys([*registry["material_forms"], "8-K/A"]))
                 bound = parse_sec_submissions(issuer, index_payload,
-                    material_forms=registry["material_forms"], material_keywords=registry["material_title_keywords"])
+                    material_forms=archive_forms, material_keywords=registry["material_title_keywords"])
                 if not any(e["accession_number"] == accession and e["source_url"] == expected
                         and _accepted_ms(e["accepted_at"]) == disclosed for e in bound):
                     raise ValueError("SEC_DOCUMENT_CIK_MISMATCH")
