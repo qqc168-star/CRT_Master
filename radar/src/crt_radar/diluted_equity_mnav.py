@@ -378,6 +378,18 @@ def build_disclosed_mnav_candidate(
                         effective_date=row.get("effective_date"))
         if selected.get(field) != expected:
             return finish("CANDIDATE_ISSUER_SELECTION_MISMATCH")
+    result.update(source_qualification="UNVERIFIED_NORMALIZED_INPUTS",
+                  trusted_selection_state="BLOCKED_TRUSTED_PRODUCER_NOT_IMPLEMENTED",
+                  market_source_qualification="UNVERIFIED_NORMALIZED_INPUTS")
+    return _research_result(result, values, "UNVERIFIED_DISCLOSED_POINT_IN_TIME_RESEARCH_ARITHMETIC_ONLY")
+
+
+def _research_result(result, values, reason):
+    def finish(code):
+        return _finite_copy({**result, "reason": code})
+
+    if any(not _is_positive_number(v) for v in values.values()):
+        return finish("MNAV_COMPONENT_INPUT_INVALID")
     cap, btc_value = _market_values(values)
     if not _is_positive_number(cap) or not _is_positive_number(btc_value):
         return finish("MNAV_PRODUCT_NONFINITE")
@@ -385,8 +397,145 @@ def build_disclosed_mnav_candidate(
     if not _is_positive_number(ratio):
         return finish("MNAV_RESULT_NONFINITE")
     result.update(state="RESEARCH_AVAILABLE", research_mnav=ratio,
-                  diluted_equity_market_cap_usd=cap, btc_market_value_usd=btc_value,
-                  source_qualification="UNVERIFIED_NORMALIZED_INPUTS",
-                  trusted_selection_state="BLOCKED_TRUSTED_PRODUCER_NOT_IMPLEMENTED",
-                  market_source_qualification="UNVERIFIED_NORMALIZED_INPUTS")
-    return finish("UNVERIFIED_DISCLOSED_POINT_IN_TIME_RESEARCH_ARITHMETIC_ONLY")
+                  diluted_equity_market_cap_usd=cap, btc_market_value_usd=btc_value)
+    return finish(reason)
+
+
+def _chart_quote(root, symbol, cutoff):
+    """Replay a retained USD chart snapshot, preserving the provider's trade clock."""
+    import hashlib
+    import json
+
+    folder = root / "market-raw"
+    receipt = json.loads((folder / f"{symbol}.json").read_bytes())
+    raw = (folder / f"{symbol}.raw").read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d"
+    retrieved = receipt["retrieval_time"]
+    if (receipt["source_ref"] not in (url, url + "&includePrePost=true")
+            or digest != receipt["raw_sha256"] or type(retrieved) is not int
+            or not 0 < retrieved <= cutoff):
+        raise ValueError("MARKET_CAPTURE_INVALID")
+    chart = json.loads(raw)["chart"]
+    data, = chart["result"]
+    meta = data["meta"]
+    if (chart.get("error") or meta["symbol"] != symbol or meta["currency"] != "USD"
+            or meta["dataGranularity"] != "1m"):
+        raise ValueError("MARKET_IDENTITY_INVALID")
+    at, value = meta["regularMarketTime"], meta["regularMarketPrice"]
+    if type(at) is not int or not 0 < at * 1000 <= retrieved or not _is_positive_number(value):
+        raise ValueError("MARKET_QUOTE_INVALID")
+    session, kind = "CONTINUOUS", "LAST_TRADE"
+    if symbol != "BTC-USD":
+        periods = meta["currentTradingPeriod"]
+        regular = periods["regular"]
+        session = "REGULAR" if regular["start"] <= at < regular["end"] else "LAST_REGULAR"
+        if cutoff >= regular["end"] * 1000 or cutoff < regular["start"] * 1000:
+            session = "CLOSED_LAST_REGULAR"
+        if receipt["source_ref"].endswith("includePrePost=true"):
+            closes = data["indicators"]["quote"][0]["close"]
+            for start, close in zip(data["timestamp"], closes, strict=True):
+                if (type(start) is int and start > at and start % 60 == 0
+                        and (start + 60) * 1000 <= retrieved and _is_positive_number(close)
+                        and any(periods[k]["start"] <= start < periods[k]["end"] for k in ("pre", "post"))):
+                    at, value, session, kind = start, close, "EXTENDED", "MINUTE_CLOSE"
+    interval = {}
+    if kind == "MINUTE_CLOSE":
+        interval = dict(interval_start_ms=at * 1000, interval_end_ms=(at + 60) * 1000)
+    return dict(**interval, source_ref=receipt["source_ref"], retrieval_time=retrieved,
+                raw_sha256=digest, symbol=symbol, value=value, effective_time=at * 1000,
+                session=session, price_kind=kind, currency="USD")
+
+
+def _advance_reference(store, key, row, cutoff):
+    """Keep independent high-water marks even when another component is absent."""
+    kind = "DISCLOSED_MNAV:" + key
+    previous = store.latest_research_event(kind)
+    if previous and previous["retrieval_time"] > cutoff:
+        # Never let later knowledge enter historical replay or roll back a watermark.
+        return None
+    def order(r):
+        if "effective_date" in r:
+            return r["effective_date"], r["disclosure_time"] or 0
+        return r["effective_time"]
+
+    if previous:
+        if order(row) < order(previous):
+            return "SOURCE_REGRESSION"
+        if order(row) == order(previous):
+            if row["value"] != previous["value"]:
+                return "UNRESOLVED_REVISION"
+            return None
+    stamp = row.get("effective_date") or row["effective_time"]
+    event_id = f"{kind}:{row['raw_sha256']}:{stamp}:{row.get('disclosure_time')}"
+    store.record_research_event(event_id, kind, row)
+    return None
+
+
+def archive_references(archive, store, cutoff):
+    """Produce display-only candidates directly from CT and retained market bytes."""
+    from pathlib import Path
+    from .issuer_disclosed_selection import build_disclosed_archive_selection
+
+    root = Path(archive)
+    selection = build_disclosed_archive_selection(root, valuation_ms=cutoff, decision_ms=cutoff)
+    quotes = {}
+    for symbol in (*ISSUERS, "BTC-USD"):
+        try:
+            quotes[symbol] = _chart_quote(root, symbol, cutoff)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            continue
+    for asset in ISSUERS:
+        issuer = selection["issuers"].get(asset, {})
+        evidence = deepcopy(issuer.get("selected_facts", {}))
+        errors = []
+        for field, symbol in (("equity_price_usd", asset), ("btc_price_usd", "BTC-USD")):
+            if symbol in quotes:
+                evidence[field] = deepcopy(quotes[symbol])
+            else:
+                errors.append(field + ":MARKET_RAW_MISSING_OR_INVALID")
+        for field in COMPONENTS:
+            if field not in evidence:
+                if field in ("btc_holdings", "diluted_shares"):
+                    errors.append(field + ":DISCLOSURE_UNAVAILABLE")
+                continue
+            key = "BTC-USD" if field == "btc_price_usd" else asset + ":" + field
+            error = _advance_reference(store, key, evidence[field], cutoff)
+            if error:
+                errors.append(field + ":" + error)
+        limits = ["RESEARCH_ONLY", "DISCLOSURE_SCOPE_NOT_ADMITTED", "MARKET_CAPTURE_NOT_AUTHENTICATED"]
+        limits.extend(issuer.get("sec_coverage", {}).get("blockers", ["SEC_COVERAGE_UNAVAILABLE"]))
+        if not evidence.get("diluted_shares", {}).get("source_scope"):
+            limits.append("DILUTION_SCOPE_UNKNOWN")
+        equity = evidence.get("equity_price_usd", {})
+        btc = evidence.get("btc_price_usd", {})
+        if equity and btc and equity["effective_time"] != btc["effective_time"]:
+            limits.append("DIFFERENT_PRICE_CLOCKS")
+        if equity and equity["session"] in ("CLOSED_LAST_REGULAR", "LAST_REGULAR"):
+            limits.append("LAST_REGULAR_QUOTE")
+        if issuer.get("parser_blockers"):
+            limits.append("ISSUER_PARSER_LIMITATIONS")
+        interval_end = equity.get("interval_end_ms")
+        compatible = bool(interval_end and btc and
+                          _candidate_market_interval(evidence, interval_end) is None)
+        scope = evidence.get("diluted_shares", {})
+        comparable = (scope.get("source_scope") == DISCLOSED_SCOPE[asset]
+                      and scope.get("scope_qualification") == "FORMALLY_ADMITTED")
+        result = dict(asset_id=asset, as_of_ms=cutoff, formula_version=FORMULA_VERSION,
+                      candidate_version=DISCLOSED_CANDIDATE_VERSION,
+                      denominator_basis=DENOMINATOR_BASIS, external_action_performed=False,
+                      source_qualification=selection["source_qualification"],
+                      market_interval_compatible=compatible, disclosure_basis_admitted=comparable,
+                      formal_action_critical_state="BLOCKED", evidence_authority="RESEARCH_ONLY",
+                      state="BLOCKED", research_mnav=None, input_evidence=evidence,
+                      issuer_selection=issuer, limitations=limits, comparison_eligible=False,
+                      capital_eligible=False, action_output="NONE", external_action_authority="NONE")
+        if errors:
+            result["reason"] = ", ".join(errors)
+        else:
+            values = {k: evidence[k]["value"] for k in COMPONENTS}
+            result = _research_result(result, values, "DISCLOSED_REFERENCE_ONLY")
+        # Approval and source authentication are separate from basis compatibility.
+        result["calculation_eligible"] = result["research_mnav"] is not None
+        result["comparison_basis_compatible"] = compatible and comparable
+        yield result

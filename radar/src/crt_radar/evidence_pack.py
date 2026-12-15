@@ -652,6 +652,11 @@ def build_evidence_pack(
         treasury_company_ct_inputs, treasury_valuation_inputs, freshness = guard_company_source_versions(
             issuer_store,ct_inputs=treasury_company_ct_inputs,valuation_inputs=treasury_valuation_inputs,
             archive=issuer_ct_archive,as_of_ms=generated_at,require_archive=issuer_source_verification_required)
+        if isinstance(issuer_ct_archive, (str, Path)):
+            from .diluted_equity_mnav import archive_references
+            for reference in archive_references(issuer_ct_archive, issuer_store, generated_at):
+                pack["asset_facts"]["items"].append(dict(fact_type="DISCLOSED_MNAV_REFERENCE",
+                    asset_id=reference["asset_id"], evidence=reference))
     for asset, status in freshness.items():
         pack["asset_facts"]["items"].append(dict(fact_type="ISSUER_SOURCE_FRESHNESS",asset_id=asset,
             issuer_id=status["issuer_id"],evidence=status))

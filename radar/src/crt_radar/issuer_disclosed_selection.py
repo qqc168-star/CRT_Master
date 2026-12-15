@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .issuer_ratio_market_health_source import (
-    ASSETS, _accepted_ms, _document_url, build_archived_issuer_ct_inputs,
+    ASSETS, _accepted_ms, _archived_strategy_shares, _document_url, build_archived_issuer_ct_inputs,
 )
 
 VERSION = "CRT_DISCLOSED_ARCHIVE_SELECTION_RESEARCH_V0.1"
@@ -46,7 +46,13 @@ def _facts(asset, parsed, decision_ms):
     """Do not select by report row order; retain each independent dated fact."""
     result = []
     binding = parsed.get("source_binding", {})
-    for row in binding.get("observations", []):
+    observations = list(binding.get("observations", []))
+    if asset == "ASST":
+        observations.extend(dict(r, claim="REPORTED_AFDS_PAIR_RESEARCH_ONLY",
+                                 dilution_scope=r["basis_ref"])
+                            for r in parsed.get("asset_history", [])
+                            if r.get("basis_ref", "").startswith("ASST_AFDS_EXCLUDES_TRADITIONAL_WARRANTS:"))
+    for row in observations:
         claim = row.get("claim")
         if asset == "ASST" and claim in (
                 "REPORTED_AFDS_PAIR_RESEARCH_ONLY",
@@ -66,7 +72,7 @@ def _facts(asset, parsed, decision_ms):
                     effective_precision="DATE", effective_time=None,
                     disclosure_time=clocks[0], first_seen_time=clocks[1],
                     retrieval_time=clocks[2], source_ref=row["source_ref"],
-                    raw_sha256=proof["raw_sha256"], claim=claim,
+                    raw_sha256=proof["raw_sha256"], source_evidence=proof, claim=claim,
                     source_scope=row.get("dilution_scope"),
                     scope_qualification="REPORTED_SCOPE_NOT_FORMALLY_ADMITTED"))
         elif asset == "MSTR" and claim == "DATED_ADSO_RESEARCH_OBSERVATION":
@@ -87,6 +93,7 @@ def _facts(asset, parsed, decision_ms):
                             source_ref=proofs["shares"]["source_url"],
                             raw_sha256=proofs["shares"]["sha256"],
                             semantic_raw_sha256=proofs["notes"]["sha256"],
+                            source_evidence=proofs,
                             claim=claim, source_scope=obs["share_basis"],
                             share_precision=obs.get("share_precision"),
                             scope_qualification="REPORTED_SCOPE_NOT_FORMALLY_ADMITTED"))
@@ -105,6 +112,11 @@ def _select(facts, valuation_ms):
             continue
         latest = max(r["effective_date"] for r in visible)
         at = [r for r in visible if r["effective_date"] == latest]
+        # A later public restatement can correct an earlier same-date value.
+        # Capture order alone cannot establish precedence.
+        if all(r["disclosure_time"] is not None for r in at):
+            newest = max(r["disclosure_time"] for r in at)
+            at = [r for r in at if r["disclosure_time"] == newest]
         if len({r["value"] for r in at}) != 1:
             blockers.append(dict(field=field, code="SAME_DATE_CONFLICT_UNRESOLVED"))
             continue
@@ -113,7 +125,9 @@ def _select(facts, valuation_ms):
         # Unknown publication captured after t cannot prove it was public at t.
         late = [r for r in rows if r["first_seen_time"] > valuation_ms
                 and r["effective_date"] >= latest
-                and (r["effective_date"] > latest or r["value"] != at[0]["value"])]
+                and (r["effective_date"] > latest or (r["value"] != at[0]["value"]
+                     and (not r["disclosure_time"] or not at[0]["disclosure_time"]
+                          or r["disclosure_time"] >= at[0]["disclosure_time"])))]
         if late:
             blockers.append(dict(field=field, code="POSSIBLE_SUPERSEDING_FACT_NOT_LOCALLY_VISIBLE",
                                  sources=sorted({r["source_ref"] for r in late})))
@@ -199,7 +213,7 @@ def build_disclosed_archive_selection(archive, *, valuation_ms, decision_ms):
 
     No user-provided values, coverage flags, selection receipts or approval
     switches are accepted. This does not authenticate how bytes entered disk.
-    Existing formal V0.2 and the arithmetic-only research builder stay isolated.
+    Research availability is independent of SEC scan completeness.
     """
     if (type(valuation_ms) is not int or type(decision_ms) is not int
             or not 0 < valuation_ms <= decision_ms):
@@ -213,8 +227,18 @@ def build_disclosed_archive_selection(archive, *, valuation_ms, decision_ms):
         manifest = json.loads((root/"sec-disclosures"/"manifest.json").read_text(encoding="utf-8-sig"))
         parsed = build_archived_issuer_ct_inputs(root, as_of_ms=decision_ms)
     except (OSError,ValueError,TypeError,KeyError,OverflowError):
-        result["reason"]="ARCHIVE_REPARSE_FAILED"
-        return result
+        result["reason"] = "ARCHIVE_REPARSE_FAILED"
+        # Strategy's paired originals are independently verifiable without SEC.
+        observations = []
+        for path in sorted((root / "shares-raw").glob("retrieval-*.json")):
+            try:
+                observations.extend(_archived_strategy_shares(root, decision_ms, path))
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                continue
+        if not observations:
+            return result
+        manifest = []
+        parsed = {"ASST": {}, "MSTR": {"source_binding": {"observations": observations}}}
     for asset in ASSETS:
         row = dict(state="BLOCKED",selected_facts={},blockers=[],
                    parser_blockers=parsed[asset].get("source_binding",{}).get("blockers",[]))
@@ -223,8 +247,12 @@ def build_disclosed_archive_selection(archive, *, valuation_ms, decision_ms):
             facts = _facts(asset, parsed[asset], decision_ms)
             selected, blockers = _select(facts, valuation_ms)
             row.update(selected_facts=selected,blockers=blockers,observed_fact_count=len(facts))
+            if not blockers and selected["diluted_shares"].get("source_scope"):
+                row["state"] = "RESEARCH_AVAILABLE"
             row["sec_coverage"]=_sec_coverage(root,manifest,asset,selected,valuation_ms,decision_ms)
         except (OSError,ValueError,TypeError,KeyError,OverflowError):
             row["blockers"].append(dict(code="ARCHIVE_FACT_OR_INDEX_REVIEW_FAILED"))
         row["blockers"].append(dict(code="FORMAL_SCOPE_AND_TRUSTED_COVERAGE_NOT_ADMITTED"))
+    if any(r["state"] == "RESEARCH_AVAILABLE" for r in result["issuers"].values()):
+        result["state"] = "RESEARCH_AVAILABLE"
     return result

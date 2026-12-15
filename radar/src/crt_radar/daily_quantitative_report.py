@@ -507,6 +507,19 @@ def build_report(pack, *, context=None, forecast=None, original_pre=None, genera
         basis=FORMULA+" = "+substitution, inputs={"formula_version":FORMULA_VERSION, "substitution":substitution,
             "values":values, "formal_validation":checked, "buy_eligible":False})
 
+    for fact in pack.get("asset_facts", {}).get("items", []):
+        if fact.get("fact_type") == "DISCLOSED_MNAV_REFERENCE":
+            ref = fact["evidence"]
+            asset = ref["asset_id"]
+            add("Strategy 六維" if asset == "MSTR" else "Strive ③",
+                asset + " disclosed diluted mNAV (reference)", ref["research_mnav"],
+                basis=FORMULA + " · " + ", ".join(f"{key}={r['value']}" for key, r in ref["input_evidence"].items()),
+                evidence=[dict(r, source_as_of_date=r.get("effective_date"),
+                               dilution_scope=r.get("source_scope"),
+                               availability_semantics=r.get("session") or r.get("source_scope"))
+                          for r in ref["input_evidence"].values()],
+                inputs=ref, reason=", ".join([ref["reason"], *ref["limitations"]]))
+
     burden = organs["capital_burden_resilience"].get("current") or {}
     if not _ct_visible(burden,cutoff): burden={}
     reported = snapshots[-1] if snapshots else {}

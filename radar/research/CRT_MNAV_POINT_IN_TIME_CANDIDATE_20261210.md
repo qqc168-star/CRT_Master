@@ -1,15 +1,36 @@
-# CRT mNAV 時間資格根治候選（未批准）
-基準 main ff17202409f157c34dee2804022b3a74488d45db。修復目的：不再把公司低頻披露與同步市場價格混為同一原始時點。既有正式 V0.2 公式、嚴格時間判斷、正式歷史與下游皆保持不變。本 PR 是第一個可執行隔離候選，不是已完成正式資格。不得合併升格、部署或交易。
-  
-## 候選語義
-以市場完整時間區間終點 t 為估值時點，股票與 BTC 同區間美元價格；公司股數、BTC 數量是截至 t 可知且經來源管線選定的披露值，保留各自原始有效、揭露、首次取得與擷取時間。不宣稱未披露的實際股數/持幣量沒有變動。發布日不能替代生效日；日期精度不得虛填盤中時間。任何市場來源選擇、日曆、時間粒度、價格語義和來源政策須由既有 registry/market intake 審查。
+# CRT 稀釋 mNAV 候選修訂（#192，待最終驗收及批准）
 
-## 上游未閉合
-- 現有 issuer_ratio_market_health_source.py 已有 parse_strategy_shares、_archived_strategy_shares、SEC issuer archive/hash/index 驗證及修正申報/衝突處理。重用，不另建爬蟲。仍須把原始日精度、可見時鐘及完整ADS0（ADSO）範圍獨立驗真；不得從 Ledger 報告日期補造有效時間。ASST 需證明傳統權證及後續新權證完整覆蓋。
-- 由現有來源管線產生可驗真 issuer_selection：原始來源掃描範圍、SEC索引/修訂/取消/新公告、selected_facts、衝突及失敗；coverage COMPLETE 不得由呼叫者自行簽名，缺失拒絕。candidate 僅驗證已合格正規化收據形狀，和既有正式 builder 一樣不驗真原始 bytes。不能以「沒找到新公告」證明實際資產沒變；如來源不可及，仍 BLOCKED。不得無條件 forward-fill、虛構 TTL、把已知截點回填成同時點。
-- 由既有市場 intake 取得同時點完整區間股票/BTC美元價格，禁止拼不同最後成交時刻。
-- 正式升格需使用者及獨立紅隊裁決新的 disclosed-as-known 語義，接入 CT/compact projection/ObservationStore/Evidence Pack，且歷史分布不得混同原 V0.2。現有正式 validator 與正式 schema 不變。候選輸出只有 research_mnav，formal_action_critical_state BLOCKED，無交易權。
-- 真實來源待驗：MSTR 最新官方 shares 原頁曾返回舊版，12/7 SEC原頁直接開啟受阻；ASST 12/4 股數130567252及 BTC43542，12/7 修正申報BTC44210.2。這是證據增量，不是正式對齊。SEC https://www.sec.gov/Archives/edgar/data/1920406/000162828026077537/asst-20261207.htm 與 https://www.sec.gov/Archives/edgar/data/1920406/000162828026077662/asst-20261207.htm 。不把聊天報價或公司歷史值冒充當次合格證據。
+2026-10-13 的公式保持唯一有效。稀釋 mNAV = 稀釋股數 × 美元股價 ÷（持有 BTC 數量 × BTC 美元價格）。本次只開放參考值。正式 V0.2 收據、歷史百分位、比較及資本決策的准入仍沿用原規則。
 
-## 驗收
-合成測試：兩公司分離時點但同步市場、舊正式契約仍拒絕、來源掃描缺失/過期/錯公司、修正替換、價源時間及口徑、事後可見性、稀釋範圍/來源雜湊。未取得真實合格收據之前不可宣稱修復完成。保留 2027/04/30 首次淨匯款 $1500 及半年週期，與本 PR 無關；不得影響資本配置。
+## 資格與時點
+
+- 計算以封包產生時間為可知截點。兩項公司數字逐欄選取，保留來源日期、披露時間、首次可見時間、擷取時間、範圍及雜湊。日期精度只用日末保守判斷是否可見。未知發布時間留空。公司長期未更新時仍可使用可驗的最近披露，無法據此推斷未披露的變化。
+- 同一有效日若有較晚的公開更正，以已可見的新披露為準。同時衝突或僅有不同下載時間而無發布次序，均拒絕猜測。ObservationStore 分欄保存研究紀錄，來源倒退、原件遺失或損毀不以歷史值冒充當期。個股失效不封鎖另一家公司。
+- 市場各取可驗的原始美元報價，延長盤取已結束分鐘的收價，休市標明上次正常盤報價。原始時鐘差異保留。封包中每家公司有獨立的 DISCLOSED_MNAV_REFERENCE，日報以 RESEARCH_ONLY 顯示可算結果。歷史長度不影響當期算術。
+- 正式比較需要可相互比對的已完成價格區間、相同價格口徑、已准入的公司稀釋範圍及充分來源覆蓋。兩筆最後成交落在同一分鐘，仍不足以證明完整區間。參考結果不進入正式 CDF，沒有資本或交易權。原有正規化收據的 COMPLETE 檢查僅供其嚴格路徑使用。原件路徑直接重用候選計算器，無須自填 COMPLETE。
+
+## 原件重播
+
+使用既有日報的 --issuer-ct-archive，保留 sec-disclosures 和 shares-raw 原件。其下 market-raw 目錄對 MSTR、ASST、BTC-USD 各保存 SYMBOL.raw 原始回應和 SYMBOL.json 收據。收據包括 source_ref、raw_sha256、retrieval_time（實際擷取 UTC 毫秒）。支援的研究來源為 https://query1.finance.yahoo.com/v8/finance/chart/SYMBOL?interval=1m&range=1d，可附加 &includePrePost=true。保留每批獨立快照，在同一 ObservationStore 依序重播。此路徑只讀本地快照，未新增排程、來源登錄或網路抓取權限。雜湊證明保留內容一致，不能驗證擷取者身分。
+
+## 2026-12-15 真實原件驗收
+
+公司資料來自 [Strategy shares](https://www.strategy.com/shares) 及 [notes](https://www.strategy.com/notes)，以及 [Strive 12 月 14 日 8-K](https://www.sec.gov/Archives/edgar/data/1920406/000162828026078732/asst-20261214.htm)。另讀兩家公司 SEC submissions、MSTR 12 月 14 日及 ASST 至 12 月 15 日的近期 8-K，包括 12 月 7 日修正案。未完成全部附件、IR 及截點前全部事件審查。Strategy 12 月 13 日 ADSO 為千股精度，公開時刻未知。Strive 12 月 11 日 AFDS 未證明所有權證覆蓋。
+
+|公司|稀釋股數|BTC|首批美元股價及 UTC|首批參考值|第二批美元股價及 UTC|第二批參考值|
+|---|---:|---:|---|---:|---|---:|
+|MSTR|469360000|853500|58.06 14:52:33|0.7047862330896968|57.667 14:58:08|0.7050272763767745|
+|ASST|131658646|44310|8.331 14:52:28|0.5464149834903914|8.251 14:58:04|0.5450423299334167|
+
+BTC 首批 45302.50 美元（14:52:22 UTC），第二批 44980.47 美元（14:58:03 UTC）。第二批後重送首批，兩家公司均顯示 SOURCE_REGRESSION 並留空，恢復第二批後結果一致。實測範圍為原件、CT 解析、ObservationStore、Evidence Pack、日報 JSON 及 Markdown。其他來源未執行，來源閘門標為 BLOCKED。盤外與故障情境另用離線測試。台灣 21:32 座標只用於歷史算術測試。
+
+第二批封包雜湊為 078b018cbcc9cd29b25b834d92fc055d40499458ffb965d1b8f5b6c1b0cd9505。下表記錄第二批原件 SHA-256 以便對照。未把供應商原始內容提交到版本庫。
+
+|原件|SHA-256|
+|---|---|
+|Strategy shares|1c525ff1a0b033aee30b0067e0a377b41b6e4dbb1a1e41cb92d646c8ae511063|
+|Strategy notes|90a9aee6424525741f01f19b21a9f6d0f42dfbd656594d1f3f6117d59b19b306|
+|Strive 8-K|71cbaf6f6ea91c5df5ee350de213a0ea05b9de1b76bd61ca542225752f1dd60e|
+|MSTR|eba6865f27d26eb6d0cd9410ebc66bed5a11f0c43cdc2a9426c4987672a0bcc6|
+|ASST|3b19a30376f4eb484bf1f25d99b07be377546c5511d887cd165b820a3a1c2330|
+|BTC-USD|727285a5b579b78d06199371297dcf6975358d7ab7d9498a364a86022438f4d1|
