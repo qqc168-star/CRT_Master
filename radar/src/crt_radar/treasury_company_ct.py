@@ -477,6 +477,9 @@ def _price(raw: Any, issuer: str, as_of: int) -> dict:
     if upstream["state"] != "AVAILABLE":
         _block(out, "mnav", upstream["reason"])
         return out
+    if not upstream["comparison_eligible"]:
+        _block(out, "mnav", "MNAV_COMPARISON_INPUTS_UNQUALIFIED")
+        return out
     if meta["effective_time"] != upstream.get("effective_time"):
         _block(out, "mnav", "MNAV_COMPONENT_EFFECTIVE_TIME_MISMATCH")
         return out
@@ -751,7 +754,7 @@ def _valuation_row(raw: Any, asset: str, as_of: int, out: dict) -> dict | None:
         # Recompute its components rather than trusting a tracker ratio/tag.
         calculated = validate_diluted_mnav_evidence(raw, as_of_ms=as_of, asset_id=asset)
         value = raw.get("mnav")
-        if calculated.get("state") != "AVAILABLE":
+        if not calculated.get("comparison_eligible"):
             _block(out, "mnav_history", "RESEARCH_MNAV_FORMULA_COMPONENTS_UNQUALIFIED")
             return None
         authority = "RESEARCH_SECONDARY_EVIDENCE"
@@ -1277,7 +1280,7 @@ def compact_treasury_valuation_context(pack: dict) -> dict:
             "external_action_performed": False}
         checked = validate_diluted_mnav_evidence(receipt, asset_id=asset,
             as_of_ms=pack.get("generated_at_ms"))
-        if checked["state"] != "AVAILABLE":
+        if not checked.get("comparison_eligible"):
             old_value = row["diluted_mnav"]
             if _number(old_value):
                 row["legacy_reported_valuation"] = {

@@ -17,7 +17,7 @@
 
 ```text
 formula_version = CRT_DILUTED_MNAV_BTC_MARKET_VALUE_V1
-schema_version = CRT_DILUTED_EQUITY_MNAV_EVIDENCE_V0.2
+schema_version = CRT_DILUTED_EQUITY_MNAV_EVIDENCE_V0.3
 semantic_ref = radar/RELEASE/CRT_DILUTED_MNAV_SEMANTIC_REVISION_20261013.md
 denominator_basis = BTC_HOLDINGS_MARKET_VALUE_USD
 mnav = (diluted_shares * equity_price_usd) / (btc_holdings * btc_price_usd)
@@ -29,16 +29,22 @@ mnav = (diluted_shares * equity_price_usd) / (btc_holdings * btc_price_usd)
 
 ## 元件來源、股數口徑及時間資格
 
+#192 正式修訂方案待使用者批准生效及合併。2026-10-13 的批准只沿用其原有範圍。舊版 CRT_DILUTED_EQUITY_MNAV_EVIDENCE_V0.2 隨原版本重播，四項同時生效的限制退役。
+
+最新可知，分別註記；有值即算，依質使用；有新即更，有誤即正；來源失效，明示限制。
+
+#192 的 V0.3 正式當期估值按封包截點逐欄選取可驗的最新可見值。分別保留有效日或原時刻、披露、首次可見、擷取、來源、雜湊、交易時段與原始稀釋範圍。日期不補時分秒，未知發布留空。已知較晚的同日更正優先，無序衝突、未來、失效、倒退或缺件只阻擋受影響項，不回填舊值。部分稀釋可按披露範圍計算，不能推定完整。完整稀釋比較另驗範圍准入、來源覆蓋及價格可比性。歷史百分位另驗同口徑及至少二十筆獨立先前觀測。資本決策另過既有行動關鍵證據與授權檢查，當期數字不授權交易。
+
 正式計算只接受 MSTR（Strategy 普通股）及 ASST（Strive 普通股）各自合格的四項原始元件：
 
-- `diluted_shares`：來源的原始稀釋股數，保存 `basis_ref`、非空 `dilution_scope` 及明確的 `coverage_state = COMPLETE`。不得自行增減股份，ASST（Strive 普通股）的傳統認股權證排除範圍必須明示；保存報告範圍不代表該範圍已獲批准為完整正式稀釋口徑。缺失或部分覆蓋不能由接入器推定完整。
+- `diluted_shares`：來源的原始稀釋股數，保存 `basis_ref`、非空 `dilution_scope` 及實際覆蓋狀態，只有完整比較才要求 `coverage_state = COMPLETE`。不得自行增減股份，ASST（Strive 普通股）的傳統認股權證排除範圍必須明示；保存報告範圍不代表該範圍已獲批准為完整正式稀釋口徑。缺失或部分覆蓋不能由接入器推定完整。
 - `equity_price_usd`：美元股票價格，保留完整交易日收盤、盤前或即時報價的來源語義。
 - `btc_holdings`：同一公司、同一資產範圍的 BTC（比特幣）持有量。
 - `btc_price_usd`：合格美元 BTC（比特幣）價格，不能用未核驗研究假設替代。
 
-每項須具可解析的來源參照、原始 SHA256（雜湊）、驗真資格及四座證據時鐘：有效時間、揭露時間、首次取得時間、擷取時間。四項有效時點必須對齊，四座時鐘順序須有效，擷取時間不得晚於本次驗證時間。不得替未證明的 MSTR（Strategy 普通股）ADSO（假設稀釋流通股數）補造有效時間。
+每項須具可解析的來源參照、原始 SHA256（雜湊）、驗真資格及四座證據時鐘：有效時間、揭露時間、首次取得時間、擷取時間。四項有效時點獨立，已知的四座時鐘順序須有效，擷取時間不得晚於本次驗證時間。不得替未證明的 MSTR（Strategy 普通股）ADSO（假設稀釋流通股數）補造有效時間。
 
-缺值、零值、非有限值、來源不合格、時點錯配、稀釋範圍不明或總額與元件不符時，受影響的正式估值主張維持 `BLOCKED`。獨立有效的公司健康及研究證據保留，未知不當零，不以舊快照補成當次合格。
+缺值、零值、非有限值、來源不合格、時鐘倒置、稀釋範圍不明或總額與元件不符時，受影響的正式估值主張維持 `BLOCKED`。獨立有效的公司健康及研究證據保留，未知不當零，不以舊快照補成當次合格。
 
 ## 版本、歷史分布與下游一致性
 

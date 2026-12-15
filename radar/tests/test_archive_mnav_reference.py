@@ -50,7 +50,7 @@ class ArchiveReferenceTests(unittest.TestCase):
         rows = self.read()
         for asset in ("MSTR", "ASST"):
             r = rows[asset]
-            self.assertGreater(r["research_mnav"], 0)
+            self.assertGreater(r["mnav"], 0)
             self.assertIn("DIFFERENT_PRICE_CLOCKS", r["limitations"])
             self.assertFalse(r["comparison_eligible"] or r["capital_eligible"])
             self.assertEqual(r["input_evidence"]["equity_price_usd"]["session"], "REGULAR")
@@ -65,7 +65,7 @@ class ArchiveReferenceTests(unittest.TestCase):
         trade = rows["MSTR"]["input_evidence"]["equity_price_usd"]
         self.assertEqual((trade["session"], trade["value"]), ("EXTENDED", 21))
         self.assertEqual(rows["ASST"]["input_evidence"]["equity_price_usd"]["session"], "CLOSED_LAST_REGULAR")
-        self.assertTrue(all(r["research_mnav"] for r in rows.values()))
+        self.assertTrue(all(r["mnav"] for r in rows.values()))
 
     def test_regression_outage_corruption_future_and_recovery(self):
         self.read()
@@ -73,12 +73,12 @@ class ArchiveReferenceTests(unittest.TestCase):
         self.assertIn("REGRESSION", self.read()["ASST"]["reason"])
         self.quote("ASST", S - 1)
         (self.folder / "MSTR.raw").unlink()
-        self.assertGreater(self.read()["ASST"]["research_mnav"], 0)
-        self.assertIsNone(self.read()["MSTR"]["research_mnav"])
+        self.assertGreater(self.read()["ASST"]["mnav"], 0)
+        self.assertIsNone(self.read()["MSTR"]["mnav"])
         self.quote("MSTR", S + 120)
-        self.assertIsNone(self.read()["MSTR"]["research_mnav"])
+        self.assertIsNone(self.read()["MSTR"]["mnav"])
         (self.folder / "BTC-USD.raw").write_bytes(b"{}")
-        self.assertTrue(all(r["research_mnav"] is None for r in self.read().values()))
+        self.assertTrue(all(r["mnav"] is None for r in self.read().values()))
 
     def test_new_filing_and_correction(self):
         r = self.read()["ASST"]["input_evidence"]["btc_holdings"]
@@ -91,10 +91,10 @@ class ArchiveReferenceTests(unittest.TestCase):
         pack = build_evidence_pack(gate(0), observation_db=self.root / "pack.db",
                                    generated_at_ms=T, issuer_ct_archive=self.root)
         report = build_report(pack, generated_at_ms=T)
-        rows = [r for r in report["rows"] if "disclosed diluted" in r["metric"]]
+        rows = [r for r in report["rows"] if "current diluted" in r["metric"]]
         self.assertEqual(len(rows), 2)
         for r in rows:
-            self.assertEqual(r["qualification"], "RESEARCH_ONLY")
+            self.assertEqual(r["qualification"], "FORMAL_CURRENT_VALUATION")
             self.assertIn(str(r["value"]), render_markdown(report))
 
     def test_historical_arithmetic_only(self):
@@ -105,3 +105,30 @@ class ArchiveReferenceTests(unittest.TestCase):
             values = dict(diluted_shares=shares, equity_price_usd=price,
                           btc_holdings=btc, btc_price_usd=45619.25)
             self.assertAlmostEqual(_research_result({}, values, "REPLAY")["research_mnav"], expected)
+
+    def test_formal_receipt_bridge_and_no_authority_escalation(self):
+        from crt_radar.diluted_equity_mnav import validate_diluted_mnav_evidence
+        from crt_radar.gpt_handoff import _bridge_market_context
+        pack = build_evidence_pack(gate(0), observation_db=self.root / "bridge.db",
+                                   generated_at_ms=T, issuer_ct_archive=self.root)
+        projected = _bridge_market_context(pack)["current_diluted_mnav"]
+        for asset, row in self.read().items():
+            self.assertTrue(row["schema_version"].endswith("V0.3"))
+            self.assertEqual(row["state"], "AVAILABLE")
+            self.assertEqual(projected[asset]["mnav"], row["mnav"])
+            self.assertFalse(row["percentile_eligible"])
+            self.assertNotIn("research_mnav", row)
+            for key in ("comparison_eligible", "percentile_eligible", "capital_eligible"):
+                forged = dict(row, **{key: True})
+                self.assertIsNone(validate_diluted_mnav_evidence(forged, as_of_ms=T)["mnav"])
+
+    def test_failed_live_capture_never_reuses_old_files(self):
+        from unittest.mock import patch
+        from crt_radar.issuer_ratio_market_health_source import capture_mnav_quotes
+        self.assertTrue(self.read()["MSTR"]["mnav"])
+        with patch("urllib.request.urlopen", side_effect=TimeoutError):
+            batch = capture_mnav_quotes(self.root)
+        self.assertTrue((batch / "BTC-USD.json").exists())
+        for row in self.read().values():
+            self.assertIsNone(row["mnav"])
+            self.assertIn("MARKET_RAW_MISSING_OR_INVALID", row["reason"])

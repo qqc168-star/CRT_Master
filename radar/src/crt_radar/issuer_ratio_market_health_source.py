@@ -1642,6 +1642,38 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
     return outputs
 
 
+def capture_mnav_quotes(archive: Path) -> Path:
+    """Keep each daily capture immutable. Failed symbols never inherit old bytes."""
+    from http.client import HTTPException
+    from tempfile import mkdtemp
+
+    folder = archive / "market-raw"
+    folder.mkdir(parents=True, exist_ok=True)
+    batch = Path(mkdtemp(prefix="quotes-", dir=folder))
+    for symbol in ("MSTR", "ASST", "BTC-USD"):
+        url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+               "?interval=1m&range=1d&includePrePost=true")
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                if response.status != 200 or response.geturl() != url:
+                    raise ValueError("UNEXPECTED_MARKET_RESPONSE")
+                raw = response.read(4_000_001)
+                if len(raw) > 4_000_000:
+                    raise ValueError("MARKET_RESPONSE_TOO_LARGE")
+        except (HTTPException, OSError, ValueError) as exc:
+            receipt = dict(source_ref=url, failure=type(exc).__name__)
+        else:
+            receipt = dict(source_ref=url, retrieval_time=int(time.time() * 1000),
+                           raw_sha256=hashlib.sha256(raw).hexdigest())
+            (batch / f"{symbol}.raw").write_bytes(raw)
+        (batch / f"{symbol}.json").write_text(json.dumps(receipt), encoding="utf-8")
+    pointer = batch / "latest"
+    pointer.write_text(batch.name, encoding="ascii")
+    pointer.replace(folder / "latest")
+    return batch
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
 

@@ -61,7 +61,7 @@ class FormalMnavSemanticRevisionTests(unittest.TestCase):
             "`basis_ref`", "`dilution_scope`", "`coverage_state = COMPLETE`",
             "不得自行增減股份", "傳統認股權證排除範圍必須明示",
             "缺失或部分覆蓋不能由接入器推定完整",
-            "四項有效時點必須對齊", "四座時鐘順序須有效",
+            "四項有效時點獨立", "CRT_DILUTED_EQUITY_MNAV_EVIDENCE_V0.3", "四座時鐘順序須有效",
             "擷取時間不得晚於本次驗證時間", "補造有效時間",
             "原始 SHA256（雜湊）", "`BLOCKED`", "未知不當零",
         ):

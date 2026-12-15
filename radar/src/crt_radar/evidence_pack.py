@@ -655,7 +655,7 @@ def build_evidence_pack(
         if isinstance(issuer_ct_archive, (str, Path)):
             from .diluted_equity_mnav import archive_references
             for reference in archive_references(issuer_ct_archive, issuer_store, generated_at):
-                pack["asset_facts"]["items"].append(dict(fact_type="DISCLOSED_MNAV_REFERENCE",
+                pack["asset_facts"]["items"].append(dict(fact_type="CURRENT_DILUTED_MNAV",
                     asset_id=reference["asset_id"], evidence=reference))
     for asset, status in freshness.items():
         pack["asset_facts"]["items"].append(dict(fact_type="ISSUER_SOURCE_FRESHNESS",asset_id=asset,

@@ -589,8 +589,11 @@ class TreasuryCompanyCtTests(unittest.TestCase):
         data["price_financing_state"]["asset_id"] = "ASST"
         self.assertIsNone(build_treasury_company_ct(**data)["price_financing_state"]["mnav"])
 
-    def test_mnav_future_retrieval_and_cross_date_components_block(self):
-        for key, value in (("retrieval_time", T2+1), ("effective_time", T1)):
+    def test_mnav_prior_holdings_available_but_future_retrieval_blocked(self):
+        data = kwargs()
+        data["price_financing_state"]["input_evidence"]["btc_holdings"]["effective_time"] = T1
+        self.assertEqual(build_treasury_company_ct(**data)["price_financing_state"]["mnav"], .65)
+        for key, value in (("retrieval_time", T2+1), ("effective_time", T2+1)):
             with self.subTest(key=key):
                 data = kwargs()
                 data["price_financing_state"]["input_evidence"]["btc_holdings"][key] = value

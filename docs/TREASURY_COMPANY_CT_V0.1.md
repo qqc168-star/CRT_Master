@@ -96,7 +96,8 @@
 `radar/RELEASE/CRT_DILUTED_MNAV_SEMANTIC_REVISION_20261013.md`，
 `formula_version = CRT_DILUTED_MNAV_BTC_MARKET_VALUE_V1`。
 唯一公式為 `(diluted_shares * equity_price_usd) / (btc_holdings * btc_price_usd)`。
-四項元件須具來源、原始雜湊、四座時鐘及同一有效時點；稀釋股數須保存原始
+#192 V0.3 當期估值以 CURRENT_DILUTED_MNAV 逐欄保留來源、原始雜湊及獨立時鐘，日期精度不補時刻。
+CT 價格與融資比較另外要求價格可比及合格披露。比較用稀釋股數須保存原始
 `basis_ref`、`dilution_scope` 及明確 `coverage_state = COMPLETE`，不自行補股或排除股份。
 本模組重新核驗元件及其相乘總額；只有兩個總額或一個比值不能取得正式資格。
 相容欄位 `asset_nav_usd` 只能是合格 BTC（比特幣）價格乘持幣量的派生市值。

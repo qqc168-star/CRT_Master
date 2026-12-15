@@ -306,5 +306,24 @@ class GptAnalysisDoctrineTests(unittest.TestCase):
         self.assertIn("這些是驗證問題，不另長成", self.doctrine)
 
 
+    def test_research_scope_discipline_applies_to_partial_and_full_analysis(self) -> None:
+        scope = self.doctrine.split("### 3.1 Q0｜研究主張與取證範圍", 1)[1].split("## 4.", 1)[0]
+        for text in (
+            "適用每次完整或局部研究",
+            "先定問題與取證範圍，再計算，再下結論",
+            "已驗全期母本優先重用",
+            "不得將短樣本年化為實際可得融資量",
+            "若更換合理區間／口徑能翻轉判斷",
+            "發行人集中度不得單獨作為信用評分",
+            "claim-scoped BLOCKED",
+            "以 5 個交易日成交量乘全年交易日",
+            "只用某一個月或某一週發行／回購公告",
+            "新舊 ATM 額度或 IPO 疊加",
+            "不得以算術正確性冒充取樣",
+        ):
+            with self.subTest(required=text):
+                self.assertIn(text, scope)
+
+
 if __name__ == "__main__":
     unittest.main()

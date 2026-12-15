@@ -1,6 +1,6 @@
 """Read-only issuer selection from retained originals.
 
-This is a research receipt producer, not a capture authentication or admission
+This is a dated fact selector, not a capture authentication or admission
 authority. It reuses the existing SEC/shares archive parser. Missing coverage
 and missing authentication must not be filled by a caller's COMPLETE label.
 """
@@ -16,7 +16,7 @@ from .issuer_ratio_market_health_source import (
     ASSETS, _accepted_ms, _archived_strategy_shares, _document_url, build_archived_issuer_ct_inputs,
 )
 
-VERSION = "CRT_DISCLOSED_ARCHIVE_SELECTION_RESEARCH_V0.1"
+VERSION = "CRT_DISCLOSED_ARCHIVE_SELECTION_V0.2"
 FIELDS = ("btc_holdings", "diluted_shares")
 
 
@@ -213,14 +213,14 @@ def build_disclosed_archive_selection(archive, *, valuation_ms, decision_ms):
 
     No user-provided values, coverage flags, selection receipts or approval
     switches are accepted. This does not authenticate how bytes entered disk.
-    Research availability is independent of SEC scan completeness.
+    Current input availability is independent of SEC scan completeness.
     """
     if (type(valuation_ms) is not int or type(decision_ms) is not int
             or not 0 < valuation_ms <= decision_ms):
         raise ValueError("SELECTION_CUTOFF_INVALID")
     root = Path(archive)
     result = dict(schema=VERSION, state="BLOCKED", formal_mnav_state="BLOCKED",
-                  source_qualification="REPARSED_LOCAL_ARCHIVE_RESEARCH_ONLY",
+                  source_qualification="REPARSED_LOCAL_ARCHIVE_LIMITED_SCOPE",
                   valuation_ms=valuation_ms,decision_ms=decision_ms,issuers={},
                   action_output="NONE",external_action_authority="NONE")
     try:
@@ -248,11 +248,11 @@ def build_disclosed_archive_selection(archive, *, valuation_ms, decision_ms):
             selected, blockers = _select(facts, valuation_ms)
             row.update(selected_facts=selected,blockers=blockers,observed_fact_count=len(facts))
             if not blockers and selected["diluted_shares"].get("source_scope"):
-                row["state"] = "RESEARCH_AVAILABLE"
+                row["state"] = "CURRENT_INPUT_AVAILABLE"
             row["sec_coverage"]=_sec_coverage(root,manifest,asset,selected,valuation_ms,decision_ms)
         except (OSError,ValueError,TypeError,KeyError,OverflowError):
             row["blockers"].append(dict(code="ARCHIVE_FACT_OR_INDEX_REVIEW_FAILED"))
         row["blockers"].append(dict(code="FORMAL_SCOPE_AND_TRUSTED_COVERAGE_NOT_ADMITTED"))
-    if any(r["state"] == "RESEARCH_AVAILABLE" for r in result["issuers"].values()):
-        result["state"] = "RESEARCH_AVAILABLE"
+    if any(r["state"] == "CURRENT_INPUT_AVAILABLE" for r in result["issuers"].values()):
+        result["state"] = "CURRENT_INPUT_AVAILABLE"
     return result

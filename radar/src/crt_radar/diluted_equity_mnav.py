@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from copy import deepcopy
 from typing import Any
 
-SCHEMA_VERSION = "CRT_DILUTED_EQUITY_MNAV_EVIDENCE_V0.2"
+SCHEMA_VERSION = "CRT_DILUTED_EQUITY_MNAV_EVIDENCE_V0.3"
 FORMULA_VERSION = "CRT_DILUTED_MNAV_BTC_MARKET_VALUE_V1"
 SEMANTIC_REF = "radar/RELEASE/CRT_DILUTED_MNAV_SEMANTIC_REVISION_20261013.md"
 DENOMINATOR_BASIS = "BTC_HOLDINGS_MARKET_VALUE_USD"
@@ -38,14 +38,14 @@ def _finite_copy(value):
 
 def _component_reason(asset: str, values: dict, evidence: Any,
                       share_basis_ref: Any, as_of_ms: Any, *,
-                      require_same_effective_time: bool = True) -> str | None:
+                      current: bool = True) -> str | None:
     if type(as_of_ms) is not int or as_of_ms <= 0:
         return "MNAV_EVALUATION_TIME_REQUIRED"
     if not isinstance(evidence, dict):
         return "MNAV_COMPONENT_EVIDENCE_REQUIRED"
     if not isinstance(share_basis_ref, str) or not share_basis_ref.strip():
         return "MNAV_DILUTION_BASIS_REQUIRED"
-    effective = []
+
     for field, value in values.items():
         row = evidence.get(field)
         if not isinstance(row, dict):
@@ -74,18 +74,43 @@ def _component_reason(asset: str, values: dict, evidence: Any,
                 float(row["value"]), float(value), rel_tol=1e-12, abs_tol=0):
             return "MNAV_COMPONENT_VALUE_MISMATCH"
         clocks = [row.get(k) for k in ("effective_time", "disclosure_time", "first_seen_time", "retrieval_time")]
+        if current and field in ("btc_holdings", "diluted_shares") and row.get("effective_precision") == "DATE":
+            from .issuer_disclosed_selection import _date_end_ms, _native_date
+            try:
+                end = _date_end_ms(_native_date(row.get("effective_date")))
+            except (ValueError, OverflowError):
+                return "MNAV_COMPONENT_TIME_NOT_QUALIFIED"
+            if (clocks[0] is not None or end > as_of_ms or type(clocks[2]) is not int
+                    or end - 86_399_999 > clocks[2]):
+                return "MNAV_COMPONENT_TIME_NOT_QUALIFIED"
+            clocks = clocks[1:]
+        if current and row.get("disclosure_time") is None:
+            # Unknown publication stays null. Local visibility is the upper bound.
+            clocks.pop(-3)
         if (any(type(t) is not int or t <= 0 for t in clocks)
                 or clocks != sorted(clocks) or clocks[-1] > as_of_ms):
             return "MNAV_COMPONENT_TIME_NOT_QUALIFIED"
-        effective.append(clocks[0])
-    if require_same_effective_time and len(set(effective)) != 1:
-        return "MNAV_COMPONENT_EFFECTIVE_TIME_MISMATCH"
     shares = evidence["diluted_shares"]
     if (shares.get("basis_ref") != share_basis_ref
             or not isinstance(shares.get("dilution_scope"), str) or not shares["dilution_scope"].strip()
-            or shares.get("coverage_state") != "COMPLETE"):
+            or (not current and shares.get("coverage_state") != "COMPLETE")):
         return "MNAV_DILUTION_SCOPE_NOT_QUALIFIED"
     return None
+
+
+def _comparison_inputs(rows):
+    """Input eligibility only. CT still checks identity, history and source authority."""
+    stock, btc = (rows[k] for k in ("equity_price_usd", "btc_price_usd"))
+    return (rows["diluted_shares"].get("coverage_state") == "COMPLETE"
+            and stock["effective_time"] == btc["effective_time"]
+            and stock.get("price_basis") == btc.get("price_basis")
+            and all(type(r.get("disclosure_time")) is int
+                    and type(r.get("effective_time")) is int
+                    and r.get("quality_state") != "RESEARCH_ONLY"
+                    and r.get("source_class") != "RESEARCH_SECONDARY"
+                    and not r.get("archive_component") for r in rows.values())
+            and all(rows[k]["first_seen_time"] <= stock["effective_time"]
+                    for k in ("diluted_shares", "btc_holdings")))
 
 
 def _market_values(values: dict) -> tuple[float, float]:
@@ -120,6 +145,7 @@ def build_diluted_equity_mnav(
     values = dict(diluted_shares=diluted_shares, equity_price_usd=equity_price_usd,
                   btc_holdings=btc_holdings, btc_price_usd=btc_price_usd)
     result = dict(schema_version=SCHEMA_VERSION, asset_id=asset, state="BLOCKED", mnav=None,
+        calculation_eligible=False, comparison_eligible=False, percentile_eligible=False, capital_eligible=False,
         semantic_ref=semantic_ref, formula_version=FORMULA_VERSION,
         denominator_basis=DENOMINATOR_BASIS, formula=FORMULA,
         evidence_alignment_state=evidence_alignment_state, **values,
@@ -158,7 +184,9 @@ def build_diluted_equity_mnav(
         return blocked("MNAV_RESULT_NONFINITE")
     result.update(state="AVAILABLE", mnav=ratio, diluted_equity_market_cap_usd=cap,
         btc_market_value_usd=btc_value, asset_nav_usd=btc_value,
-        effective_time=input_evidence["diluted_shares"]["effective_time"],
+        effective_time=max(input_evidence[k]["effective_time"] for k in ("equity_price_usd", "btc_price_usd")),
+        calculation_eligible=True, percentile_eligible=False, capital_eligible=False,
+        comparison_eligible=_comparison_inputs(input_evidence),
         reason="QUALIFIED_DILUTED_MARKET_CAP_OVER_BTC_MARKET_VALUE")
     return result
 
@@ -167,7 +195,8 @@ def validate_diluted_mnav_evidence(raw: Any, *, as_of_ms: int, asset_id: str | N
     """Independently rederive an existing receipt; a version label is not proof."""
     fields = {k: raw.get(k) for k in COMPONENTS} if isinstance(raw, dict) else {}
     invalid = dict(state="BLOCKED", mnav=None, reason="FORMAL_MNAV_EVIDENCE_NOT_VALIDATED")
-    if (not isinstance(raw, dict) or raw.get("asset_id") not in tuple(ISSUERS)
+    if (type(as_of_ms) is not int or not isinstance(raw, dict)
+            or raw.get("asset_id") not in tuple(ISSUERS)
             or (asset_id is not None and raw["asset_id"] != asset_id)
             or raw.get("schema_version") != SCHEMA_VERSION
             or raw.get("formula_version") != FORMULA_VERSION
@@ -183,13 +212,32 @@ def validate_diluted_mnav_evidence(raw: Any, *, as_of_ms: int, asset_id: str | N
         input_evidence=raw.get("input_evidence"), as_of_ms=as_of_ms)
     if result["state"] != "AVAILABLE":
         return result
-    if (not _is_positive_number(raw.get("mnav"))
+    if (any(key in raw and raw[key] is not result[key] for key in (
+                "calculation_eligible", "comparison_eligible", "percentile_eligible", "capital_eligible"))
+            or not _is_positive_number(raw.get("mnav"))
             or not _is_positive_number(raw.get("btc_market_value_usd"))
             or not math.isclose(float(raw["mnav"]), result["mnav"], rel_tol=1e-12, abs_tol=0)
             or not math.isclose(float(raw["btc_market_value_usd"]), result["btc_market_value_usd"], rel_tol=1e-12, abs_tol=0)
             or raw.get("effective_time") != result["effective_time"]):
         return {**invalid, "reason": "MNAV_UPSTREAM_RESULT_MISMATCH"}
     return result
+
+
+def current_mnav_receipts(pack):
+    """Recheck current facts at the sealed cutoff for report and GPT consumers."""
+    seen = set()
+    cutoff = pack.get("generated_at_ms")
+    for fact in pack.get("asset_facts", {}).get("items", []):
+        if fact.get("fact_type") != "CURRENT_DILUTED_MNAV":
+            continue
+        asset, raw = fact["asset_id"], fact["evidence"]
+        if asset in seen or asset not in ISSUERS or raw.get("as_of_ms") != cutoff:
+            raise ValueError("CURRENT_MNAV_BINDING_INVALID")
+        seen.add(asset)
+        checked = validate_diluted_mnav_evidence(raw, as_of_ms=cutoff, asset_id=asset)
+        if raw.get("state") == "AVAILABLE" and checked["state"] != "AVAILABLE":
+            raise ValueError("CURRENT_MNAV_RECEIPT_INVALID")
+        yield {**raw, "mnav": checked["mnav"], "state": checked["state"]}
 
 
 def validate_compact_mnav_evidence(row: Any, *, asset_id: str, as_of_ms: int) -> dict:
@@ -217,7 +265,8 @@ def validate_compact_mnav_evidence(row: Any, *, asset_id: str, as_of_ms: int) ->
         effective_time=row.get("mnav_as_of"),
         **{key: inputs.get(key) for key in (*COMPONENTS, "diluted_equity_market_cap_usd", "btc_market_value_usd")},
         asset_nav_usd=inputs.get("btc_market_value_usd"))
-    return validate_diluted_mnav_evidence(receipt, as_of_ms=as_of_ms, asset_id=asset_id)
+    checked = validate_diluted_mnav_evidence(receipt, as_of_ms=as_of_ms, asset_id=asset_id)
+    return checked if checked.get("comparison_eligible") else invalid
 
 
 # Isolated candidate. No production caller or formal eligibility is added.
@@ -329,7 +378,7 @@ def build_disclosed_mnav_candidate(
     if checked is None:
         return finish("CANDIDATE_NATIVE_CLOCK_INVALID")
     reason = _component_reason(asset, values, checked, share_basis_ref,
-                               as_of_ms, require_same_effective_time=False)
+                               as_of_ms, current=False)
     if reason:
         return finish(reason)
     for field in ("equity_price_usd", "btc_price_usd"):
@@ -401,12 +450,11 @@ def _research_result(result, values, reason):
     return finish(reason)
 
 
-def _chart_quote(root, symbol, cutoff):
+def _chart_quote(folder, symbol, cutoff):
     """Replay a retained USD chart snapshot, preserving the provider's trade clock."""
     import hashlib
     import json
 
-    folder = root / "market-raw"
     receipt = json.loads((folder / f"{symbol}.json").read_bytes())
     raw = (folder / f"{symbol}.raw").read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
@@ -473,16 +521,24 @@ def _advance_reference(store, key, row, cutoff):
 
 
 def archive_references(archive, store, cutoff):
-    """Produce display-only candidates directly from CT and retained market bytes."""
+    """Bind CT and retained market bytes to current formal receipts."""
     from pathlib import Path
     from .issuer_disclosed_selection import build_disclosed_archive_selection
 
     root = Path(archive)
     selection = build_disclosed_archive_selection(root, valuation_ms=cutoff, decision_ms=cutoff)
     quotes = {}
+    folder = root / "market-raw"
+    pointer = folder / "latest"
+    if pointer.exists():
+        try:
+            batch = pointer.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            batch = ""
+        folder = folder / (batch if re.fullmatch(r"quotes-[a-z0-9_]+", batch) else "invalid-batch")
     for symbol in (*ISSUERS, "BTC-USD"):
         try:
-            quotes[symbol] = _chart_quote(root, symbol, cutoff)
+            quotes[symbol] = _chart_quote(folder, symbol, cutoff)
         except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError):
             continue
     for asset in ISSUERS:
@@ -503,7 +559,7 @@ def archive_references(archive, store, cutoff):
             error = _advance_reference(store, key, evidence[field], cutoff)
             if error:
                 errors.append(field + ":" + error)
-        limits = ["RESEARCH_ONLY", "DISCLOSURE_SCOPE_NOT_ADMITTED", "MARKET_CAPTURE_NOT_AUTHENTICATED"]
+        limits = ["DISCLOSURE_SCOPE_NOT_ADMITTED", "MARKET_CAPTURE_NOT_AUTHENTICATED"]
         limits.extend(issuer.get("sec_coverage", {}).get("blockers", ["SEC_COVERAGE_UNAVAILABLE"]))
         if not evidence.get("diluted_shares", {}).get("source_scope"):
             limits.append("DILUTION_SCOPE_UNKNOWN")
@@ -521,21 +577,29 @@ def archive_references(archive, store, cutoff):
         scope = evidence.get("diluted_shares", {})
         comparable = (scope.get("source_scope") == DISCLOSED_SCOPE[asset]
                       and scope.get("scope_qualification") == "FORMALLY_ADMITTED")
-        result = dict(asset_id=asset, as_of_ms=cutoff, formula_version=FORMULA_VERSION,
-                      candidate_version=DISCLOSED_CANDIDATE_VERSION,
-                      denominator_basis=DENOMINATOR_BASIS, external_action_performed=False,
-                      source_qualification=selection["source_qualification"],
-                      market_interval_compatible=compatible, disclosure_basis_admitted=comparable,
-                      formal_action_critical_state="BLOCKED", evidence_authority="RESEARCH_ONLY",
-                      state="BLOCKED", research_mnav=None, input_evidence=evidence,
-                      issuer_selection=issuer, limitations=limits, comparison_eligible=False,
-                      capital_eligible=False, action_output="NONE", external_action_authority="NONE")
+        # Archive validation proves content binding, never full dilution or source authentication.
+        basis = scope.get("source_scope")
+        for field, row in evidence.items():
+            row.update(asset_id="BTC" if field == "btc_price_usd" else asset,
+                       verification_state="VALIDATED", archive_component=True)
+            if field in ("diluted_shares", "btc_holdings"):
+                row["issuer_id"] = ISSUERS[asset]
+            else:
+                row.update(first_seen_time=row["retrieval_time"], disclosure_time=None)
+        if scope:
+            scope.update(basis_ref=basis, dilution_scope=basis)
+        values = {k: evidence.get(k, {}).get("value") for k in COMPONENTS}
+        result = build_diluted_equity_mnav(asset_id=asset, as_of_ms=cutoff,
+            semantic_ref=SEMANTIC_REF, evidence_alignment_state="VALIDATED",
+            input_evidence=evidence, share_basis_ref=basis, **values)
         if errors:
-            result["reason"] = ", ".join(errors)
-        else:
-            values = {k: evidence[k]["value"] for k in COMPONENTS}
-            result = _research_result(result, values, "DISCLOSED_REFERENCE_ONLY")
-        # Approval and source authentication are separate from basis compatibility.
-        result["calculation_eligible"] = result["research_mnav"] is not None
-        result["comparison_basis_compatible"] = compatible and comparable
+            result.update(state="BLOCKED", reason=", ".join(errors), mnav=None,
+                          diluted_equity_market_cap_usd=None, btc_market_value_usd=None, asset_nav_usd=None)
+        result.update(source_qualification=selection["source_qualification"],
+                      market_interval_compatible=compatible, disclosure_basis_admitted=comparable,
+                      comparison_basis_compatible=compatible and comparable,
+                      formal_action_critical_state="BLOCKED", evidence_authority="FORMAL_CURRENT_VALUATION",
+                      issuer_selection=issuer, limitations=limits, comparison_eligible=False,
+                      calculation_eligible=result["state"] == "AVAILABLE",
+                      percentile_eligible=False, capital_eligible=False)
         yield result

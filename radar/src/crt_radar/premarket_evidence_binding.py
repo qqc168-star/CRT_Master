@@ -314,7 +314,7 @@ def _mnav_wrapper(result: dict[str, Any] | None, asset_id: str) -> dict[str, Any
         return {**envelope, **_blocked("MNAV_RESULT_INVALID"), "mnav": None}
 
     verified = validate_diluted_mnav_evidence(result, as_of_ms=result.get("as_of_ms"), asset_id=asset_id)
-    if verified["state"] != "AVAILABLE":
+    if not verified.get("comparison_eligible"):
         return {**envelope, **_blocked(verified["reason"]), "mnav": None}
     return {**envelope, "state": "AVAILABLE", "mnav": float(value)}
 

@@ -50,13 +50,13 @@ class DisclosedMnavCandidateTests(unittest.TestCase):
             self.assertEqual(args, before)
             self.assertEqual(out["input_evidence"], before["input_evidence"])
 
-    def test_formal_contract_not_relaxed(self):
+    def test_formal_contract_accepts_prior_disclosure(self):
         args = fixture()
         args.pop("issuer_selection")
         args.pop("valuation_ms")
         result = build_diluted_equity_mnav(**args, semantic_ref=SEMANTIC_REF,
                                          evidence_alignment_state="VALIDATED")
-        self.assertEqual(result["reason"], "MNAV_COMPONENT_EFFECTIVE_TIME_MISMATCH")
+        self.assertEqual(result["mnav"], .8)
 
     def test_issuer_scan_missing_partial_or_wrong_issuer_blocked(self):
         for k, v in (("coverage_state", "PARTIAL"), ("issuer_id", ISSUERS["ASST"]),

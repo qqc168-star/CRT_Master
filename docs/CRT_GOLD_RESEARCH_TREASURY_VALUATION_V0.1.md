@@ -56,7 +56,7 @@ in `radar/RELEASE/CRT_DILUTED_MNAV_SEMANTIC_REVISION_20261013.md`:
 `(diluted_shares * equity_price_usd) / (btc_holdings * btc_price_usd)`.
 A gross BTC-asset research ratio may share its arithmetic but does not acquire
 formal qualification without the four qualified components, complete dilution
-scope and aligned clocks. Older research labels and historical acceptance are
+scope and individually verified source clocks. Older research labels and historical acceptance are
 preserved; they are not a second current formal mNAV definition. Dependency descriptions expose shared BTC price,
 liquidity and institutional inputs, with no averaging or independent-vote count.
 

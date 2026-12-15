@@ -137,3 +137,7 @@ two-task read/write remains `NOT_RUN`. A synthetic regression PASS is not a real
 market observation or investment-reasoning PASS. Historical real-source replays
 must retain their actual local acquisition dates and cannot be called prospective
 PREs or newly acquired current market evidence.
+
+## #192 正式當期估值（待批准）
+
+沿用 daily_evidence_runner 的 `--issuer-ct-archive DIR` 讀取 sec-disclosures 與 shares-raw。加入 `--capture-mnav-quotes`（Windows OBSERVATION 使用 `-CaptureMnavQuotes`）會先擷取 MSTR、ASST、BTC-USD 美元圖表，保留 market-raw/quotes-* 原件與收據，latest 指向本批。失敗項不沿用前批。省略擷取選項可離線重播，舊版 market-raw 直放原件仍可讀。公司披露仍由既有封存入口供應，行情更新不證明公司公告覆蓋完整。日報以 FORMAL_CURRENT_VALUATION 顯示當期值及限制，歷史、完整比較及資本資格另驗。

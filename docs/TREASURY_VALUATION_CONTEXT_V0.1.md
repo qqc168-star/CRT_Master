@@ -11,7 +11,10 @@ no second NAV formula, issuer fact database, season router or trading engine.
 Issuer identifiers are respectively CIK-0001050446 and CIK-0001920406. Input
 records use CT's source reference, VALIDATED verification, versioned semantic,
 effective/disclosure/first-seen/retrieval clocks and explicit basis reference.
-All four clocks must be ordered, and retrieval must be no later than evaluation.
+For comparison history, each component's four clocks must be ordered and retrieval
+must be no later than evaluation. Under #192 V0.3 the daily CURRENT_DILUTED_MNAV
+fact uses independent clocks and can retain date precision, unknown disclosure
+time and reported partial scope. This fact alone cannot enter comparison history.
 Unknown numbers remain null. Invalid current observations never fall back to an
 older valid level. Duplicate effective times are blocked, not double-counted.
 
@@ -19,7 +22,7 @@ older valid level. Duplicate effective times are blocked, not double-counted.
 `basis_ref` and `mnav`. Current unqualified mNAV means Diluted mNAV（稀釋後資產淨值倍數）
 under `radar/RELEASE/CRT_DILUTED_MNAV_SEMANTIC_REVISION_20261013.md`:
 `(diluted_shares * equity_price_usd) / (btc_holdings * btc_price_usd)`.
-Formal observations require `CRT_DILUTED_MNAV_BTC_MARKET_VALUE_V1`, the existing
+Formal history observations require `CRT_DILUTED_MNAV_BTC_MARKET_VALUE_V1`, the existing
 builder's four qualified source/hash/clock-bound components, complete original
 dilution scope and a source class ISSUER, SEC or VERIFIED_DETERMINISTIC. Cap/NAV
 totals alone cannot pass. Debt, preferred claims, cash and residual value remain
