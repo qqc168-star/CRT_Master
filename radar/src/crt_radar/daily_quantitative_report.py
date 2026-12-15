@@ -22,7 +22,7 @@ from .btc_transition_replay_evidence import (
 )
 from .company_health import DIMENSIONS
 from .diluted_equity_mnav import (
-    COMPONENTS, FORMULA, FORMULA_VERSION, SEMANTIC_REF, build_diluted_equity_mnav,
+    COMPONENTS, FORMULA, FORMULA_VERSION, SEMANTIC_REF, build_diluted_equity_mnav, current_mnav_receipts,
 )
 from .treasury_company_ct import (
     ISSUERS, _same_valuation_basis, validate_pit_replay, compact_treasury_valuation_context,
@@ -506,6 +506,20 @@ def build_report(pack, *, context=None, forecast=None, original_pre=None, genera
         reason=None if formal_bound else "FORMAL_CT_RECEIPT_NOT_BOUND_TO_THIS_TRIAL" if checked["state"]=="AVAILABLE" else checked.get("reason"),
         basis=FORMULA+" = "+substitution, inputs={"formula_version":FORMULA_VERSION, "substitution":substitution,
             "values":values, "formal_validation":checked, "buy_eligible":False})
+
+    for ref in current_mnav_receipts(pack):
+        asset = ref["asset_id"]
+        if asset == "ASST":
+            rows[:] = [r for r in rows if r["metric"] != "current diluted mNAV"]
+        add("Strategy 六維" if asset == "MSTR" else "Strive ③",
+            "current diluted mNAV" if asset == "ASST" else "MSTR current diluted mNAV", ref["mnav"],
+            state="FORMAL_CURRENT_VALUATION" if ref["state"] == "AVAILABLE" else "BLOCKED",
+            basis=FORMULA + " · " + ", ".join(f"{key}={r['value']}" for key, r in ref["input_evidence"].items()),
+            evidence=[dict(r, source_as_of_date=r.get("effective_date"),
+                           dilution_scope=r.get("source_scope"),
+                           availability_semantics=r.get("session") or r.get("source_scope"))
+                      for r in ref["input_evidence"].values()],
+            inputs=ref, reason=", ".join([ref["reason"], *ref["limitations"]]))
 
     burden = organs["capital_burden_resilience"].get("current") or {}
     if not _ct_visible(burden,cutoff): burden={}

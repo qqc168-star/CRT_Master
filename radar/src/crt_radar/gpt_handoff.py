@@ -556,6 +556,19 @@ def _bridge_market_context(
     btc_etf = compact_btc_etf_evidence(pack)
     if btc_etf:
         result["btc_etf_evidence"] = btc_etf
+    from .diluted_equity_mnav import current_mnav_receipts
+    current = {}
+    for receipt in current_mnav_receipts(pack):
+        row = {k: receipt[k] for k in (
+            "schema_version", "formula_version", "state", "mnav", "reason", "limitations",
+            "calculation_eligible", "comparison_eligible", "percentile_eligible", "capital_eligible")}
+        row["components"] = {k: {field: value for field, value in r.items() if field in (
+            "value", "effective_date", "effective_time", "disclosure_time", "first_seen_time",
+            "retrieval_time", "source_ref", "raw_sha256", "source_scope", "session", "share_precision")}
+            for k, r in receipt["input_evidence"].items()}
+        current[receipt["asset_id"]] = row
+    if current:
+        result["current_diluted_mnav"] = current
     treasury = compact_treasury_valuation_context(pack)
     if treasury:
         result["treasury_valuation_context"] = treasury

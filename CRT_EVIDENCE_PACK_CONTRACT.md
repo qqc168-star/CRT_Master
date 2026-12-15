@@ -92,7 +92,7 @@ Current unqualified `mNAV` is the user-approved Diluted mNAV（稀釋後資產�
 in `radar/RELEASE/CRT_DILUTED_MNAV_SEMANTIC_REVISION_20261013.md`:
 `(diluted_shares * equity_price_usd) / (btc_holdings * btc_price_usd)`.
 Preserve `CRT_DILUTED_MNAV_BTC_MARKET_VALUE_V1`, its four qualified components,
-source hashes, aligned clocks and original dilution scope through the existing
+source hashes, individually verified source clocks and original dilution scope through the existing
 asset evidence and GPT projection. A self-consistent legacy ratio, an unknown
 `asset_nav_usd`, or company residual value is not formal mNAV evidence. Legacy
 and research values retain explicit scope/version and cannot satisfy a missing
@@ -141,3 +141,11 @@ The Evidence Pack is evidence only.
 - It does not modify formal models.
 - It does not replace GPT judgment.
 - It does not replace the user's final capital decision.
+
+## #192 當期估值收據（待使用者批准生效）
+
+既有 asset_facts 以 CURRENT_DILUTED_MNAV 保存 V0.3 正式收據。FORMAL_CURRENT_VALUATION 表示當期用途。日報與 GPT 交接按資產及截點重算，保留 calculation_eligible、comparison_eligible、percentile_eligible、capital_eligible 各自結果與限制。不得把 DISCLOSED_MNAV_REFERENCE 改標升格。
+
+最新可知，分別註記；有值即算，依質使用；有新即更，有誤即正；來源失效，明示限制。
+
+#192 的 V0.3 正式當期估值按封包截點逐欄選取可驗的最新可見值。分別保留有效日或原時刻、披露、首次可見、擷取、來源、雜湊、交易時段與原始稀釋範圍。日期不補時分秒，未知發布留空。已知較晚的同日更正優先，無序衝突、未來、失效、倒退或缺件只阻擋受影響項，不回填舊值。部分稀釋可按披露範圍計算，不能推定完整。完整稀釋比較另驗範圍准入、來源覆蓋及價格可比性。歷史百分位另驗同口徑及至少二十筆獨立先前觀測。資本決策另過既有行動關鍵證據與授權檢查，當期數字不授權交易。

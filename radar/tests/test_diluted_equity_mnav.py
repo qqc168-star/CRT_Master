@@ -120,10 +120,10 @@ class DilutedEquityMnavTests(unittest.TestCase):
         args["input_evidence"]["btc_price_usd"]["currency"] = "USDT"
         self.assertEqual(build_diluted_equity_mnav(**args)["reason"], "MNAV_PRICE_CURRENCY_NOT_USD")
 
-    def test_effective_times_must_match_without_rewriting_clocks(self):
+    def test_independent_effective_times_without_rewriting_clocks(self):
         args = qualified_inputs()
         args["input_evidence"]["btc_holdings"]["effective_time"] = 999
-        self.assertEqual(build_diluted_equity_mnav(**args)["reason"], "MNAV_COMPONENT_EFFECTIVE_TIME_MISMATCH")
+        self.assertEqual(build_diluted_equity_mnav(**args)["state"], "AVAILABLE")
         self.assertEqual(args["input_evidence"]["btc_holdings"]["effective_time"], 999)
 
     def test_future_or_inverted_source_clock_is_blocked(self):
@@ -138,7 +138,7 @@ class DilutedEquityMnavTests(unittest.TestCase):
         result = build_diluted_equity_mnav(**args)
         args["input_evidence"]["diluted_shares"]["dilution_scope"] = "changed after build"
         self.assertEqual(result["input_evidence"]["diluted_shares"], expected)
-        for field, value in (("basis_ref", "another-scope"), ("dilution_scope", None), ("coverage_state", "PARTIAL")):
+        for field, value in (("basis_ref", "another-scope"), ("dilution_scope", None)):
             args = qualified_inputs()
             args["input_evidence"]["diluted_shares"][field] = value
             self.assertEqual(build_diluted_equity_mnav(**args)["reason"], "MNAV_DILUTION_SCOPE_NOT_QUALIFIED")

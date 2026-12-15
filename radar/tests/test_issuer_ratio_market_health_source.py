@@ -237,6 +237,41 @@ class ArchivedCapitalFactsTests(unittest.TestCase):
         index.write_bytes(raw)
         self.assertNotIn("preferred_funding_events", self.inputs()["ASST"])
 
+    def test_amended_8k_index_identity_and_settlement_are_separately_bound(self):
+        # Synthetic evidence, not copied issuer data; the issuer index must
+        # authenticate the amendment just as it authenticates an original.
+        item = self.add("ASST", "0001920406 This Amendment No. 1 on Form 8-K/A amends the Original Report. "
+                        "In addition to the above correction, on October 4, 2026, the Company settled "
+                        "the previously reported purchase of approximately 12.5 bitcoin for $1.0 million. "
+                        "Following this transaction, the Company holds 125.5 bitcoin.")
+        payload = dict(cik=1920406, name="Strive, Inc.", filings={"recent": dict(
+            accessionNumber=[item["accession"]], form=["8-K/A"], filingDate=["2026-10-05"],
+            primaryDocument=[item["primary"]], acceptanceDateTime=[item["accepted"]])})
+        index = self.root/"sec-disclosures"/"ASST-submissions.json"
+        def set_index(data):
+            raw = json.dumps(data).encode()
+            index.write_bytes(raw)
+            item.update(issuer_index_raw_sha256=hashlib.sha256(raw).hexdigest(),
+                        issuer_index_retrieved_at_ms=self.NOW-1000)
+        def observations():
+            return [r for r in self.inputs()["ASST"]["source_binding"]["observations"]
+                    if r.get("claim") == "REPORTED_SETTLED_BTC_NOT_SYNCHRONIZED_ADSO"]
+        set_index(payload)
+        rows = observations()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["btc_holdings"], 125.5)
+        self.assertEqual(rows[0]["formal_valuation_state"], "BLOCKED")
+        self.assertNotIn("diluted_shares", rows[0])
+        for key, value in (("form", ["4"]), ("accessionNumber", ["0000000000-26-000000"]),
+                           ("primaryDocument", ["other.htm"]), ("acceptanceDateTime", ["2026-10-05T15:59:58Z"])):
+            import copy
+            bad = copy.deepcopy(payload)
+            bad["filings"]["recent"][key] = value
+            set_index(bad)
+            self.assertEqual(observations(), [])
+        set_index(payload)
+        self.assertEqual(len(observations()), 1)
+
     def test_mstr_reverse_mixed_units_and_unknown_units(self):
         item = self.add("MSTR", "0001050446 As of October 4, 2026, the balances of the USD Reserve and USD Cash were $833.4 million and $4.88 billion, respectively.")
         self.assertEqual(self.inputs()["MSTR"]["burden_current"]["usd_reserve_usd"], 833400000)

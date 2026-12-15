@@ -197,7 +197,7 @@ Every unqualified `mNAV` means Diluted mNAV（稀釋後資產淨值倍數）:
 `(diluted_shares * equity_price_usd) / (btc_holdings * btc_price_usd)`.
 Its version is `CRT_DILUTED_MNAV_BTC_MARKET_VALUE_V1`; the denominator is only
 qualified BTC holdings market value, never debt/preferred/cash-adjusted residual
-equity value. Qualified source, dilution scope and aligned clocks are required
+equity value. Qualified source, dilution scope and individually verified source clocks are required
 for all four components. Debt, preferred claims, cash and residual shareholder
 value remain separate company-health evidence. Earlier seals and approvals are
 preserved as historical records; only their current mNAV interpretation is
@@ -237,3 +237,19 @@ Before adding a file, module, metric, process, or automation, ask:
 > If this disappeared, would CRT materially lose its ability to judge season, weather, dominant forces, asset roles, capital actions, or the trustworthiness of evidence supporting them?
 
 If not, default to not adding it.
+
+## Root Cause Governance（根因治理，#192 修訂待使用者批准生效）
+
+1. 真實世界可重現、可驗證的反例優先。正式規則經授權可以修訂，既有封印保留當時事實。
+2. 發現錯誤須沿資料、計算與決策追至最上游成因。病灶在正式契約就修訂該契約，研究版或旁路補丁不能結案。
+3. 派工前交叉核對施工指令、正式規則、授權與原始驗收目標。矛盾未解不得派發注定無法達標的工作。
+4. 第一次失敗即追因。相同失敗再現立即停止重複施工，重審根因、證據與原始假設後才可續作。
+5. 源頭修訂須同步遷移程式、測試、資料資格、報表及下游消費端，退役失效限制，保存版本、原件與歷史重現方法。
+6. 以原使用目標及原失敗情境驗收正式路徑，對照修訂前後。研究版、文件、CI 綠燈及局部測試都不能代替實戰驗收。
+7. 把已知錯誤、治理教訓、修訂依據與驗收結果寫回既有正式契約及主紀錄。跨聊天室、跨版本接手前先讀主紀錄。
+
+首例 #192 原派工要求保留 V0.2 四項同時生效，令真實披露與市場報價永遠無法通過正式當期驗收。該要求撤銷。日期精度、未知發布時間、範圍未全及歷史不足各有不同影響，逐項揭露，禁止混成單一否決。
+
+最新可知，分別註記；有值即算，依質使用；有新即更，有誤即正；來源失效，明示限制。
+
+#192 的 V0.3 正式當期估值按封包截點逐欄選取可驗的最新可見值。分別保留有效日或原時刻、披露、首次可見、擷取、來源、雜湊、交易時段與原始稀釋範圍。日期不補時分秒，未知發布留空。已知較晚的同日更正優先，無序衝突、未來、失效、倒退或缺件只阻擋受影響項，不回填舊值。部分稀釋可按披露範圍計算，不能推定完整。完整稀釋比較另驗範圍准入、來源覆蓋及價格可比性。歷史百分位另驗同口徑及至少二十筆獨立先前觀測。資本決策另過既有行動關鍵證據與授權檢查，當期數字不授權交易。

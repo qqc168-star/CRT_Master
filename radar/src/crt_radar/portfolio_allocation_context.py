@@ -1539,7 +1539,7 @@ def _valuation_evidence(pack: dict[str, Any]) -> dict[str, Any]:
             "external_action_performed": False} if isinstance(current, dict) else None
         calculated = validate_diluted_mnav_evidence(receipt, asset_id=asset,
             as_of_ms=pack.get("generated_at_ms"))
-        current_formula = (current_formula and calculated["state"] == "AVAILABLE"
+        current_formula = (current_formula and calculated.get("comparison_eligible")
             and _number(evidence.get("diluted_mnav")) is not None
             and math.isclose(evidence["diluted_mnav"], calculated["mnav"], rel_tol=1e-12))
         def claim_value(name: str) -> Any:

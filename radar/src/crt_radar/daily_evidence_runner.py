@@ -667,9 +667,6 @@ def run_daily_evidence(
     if issuer_ct_archive is not None:
         if treasury_company_ct_inputs is not None:
             raise ValueError("Supply retained issuer archive or normalized CT inputs, not both")
-        from .issuer_ratio_market_health_source import build_archived_issuer_ct_inputs
-        treasury_company_ct_inputs = build_archived_issuer_ct_inputs(
-            issuer_ct_archive, as_of_ms=generated_at_ms if generated_at_ms is not None else (now_ms if now_ms is not None else int(time.time() * 1000)))
     source_gate = run_source_gate(
         registry,
         fetch_overrides=fetch_overrides,
@@ -850,6 +847,8 @@ def run_daily_evidence(
         reflexivity_input=reflexivity_input,
         treasury_valuation_inputs=treasury_valuation_inputs if treasury_valuation_inputs is not None else {},
         treasury_company_ct_inputs=treasury_company_ct_inputs,
+        issuer_ct_archive=issuer_ct_archive,
+        issuer_source_verification_required=True,
         btc_long_horizon_context=btc_long_horizon_context,
         portfolio_allocation_inputs=portfolio_allocation_inputs,
         fixed_income_inputs=fixed_income_inputs,
@@ -1202,7 +1201,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--issuer-ct-archive", type=Path, default=None,
         help="Read-only retained official SEC archive; four-clock CT binding, no collection.")
+    parser.add_argument("--capture-mnav-quotes", action="store_true",
+                        help="Retain fresh MSTR, ASST and BTC-USD charts in the issuer archive before valuation.")
     args = parser.parse_args(argv)
+    if args.capture_mnav_quotes and args.issuer_ct_archive is None:
+        parser.error("--capture-mnav-quotes requires --issuer-ct-archive")
 
     if (
         args.acceptance_wake_percentile is not None
@@ -1339,6 +1342,9 @@ def main(argv: list[str] | None = None) -> int:
     if (len(set(resolved)) != len(resolved) or any(p in occupied for p in resolved)
             or any(p.exists() for p in new_outputs)):
         raise ValueError("NEW_LOCAL_OUTPUT_EXISTS_OR_COLLIDES")
+    if args.capture_mnav_quotes:
+        from .issuer_ratio_market_health_source import capture_mnav_quotes
+        capture_mnav_quotes(args.issuer_ct_archive)
     source_gate_capture = {} if new_outputs else None
     # One retained ETF receipt for both the pack and the report. Do not
     # reread a mutable file or fetch a second vintage between the two.

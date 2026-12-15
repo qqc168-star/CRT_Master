@@ -5,6 +5,7 @@ param(
     [string]$QualifiedEquityDailySource = "",
     [Nullable[double]]$AcceptanceWakePercentile = $null,
     [switch]$ConfirmAcceptanceWakeOverride,
+    [switch]$CaptureMnavQuotes,
     [ValidateSet("ISOLATION_ONLY", "OBSERVATION")]
     [string]$RunMode = "ISOLATION_ONLY"
 )
@@ -236,6 +237,7 @@ else {
 # Read existing inputs only. Archive and direct company inputs are mutually exclusive.
 if (Test-Path -LiteralPath (Join-Path $IssuerCtArchive "sec-disclosures\manifest.json")) {
     $RunnerArgs += @("--issuer-ct-archive", $IssuerCtArchive)
+    if ($CaptureMnavQuotes) { $RunnerArgs += @("--capture-mnav-quotes") }
 }
 elseif (Test-Path -LiteralPath $TreasuryCompanyCtInputs) {
     $RunnerArgs += @("--treasury-company-ct-inputs", $TreasuryCompanyCtInputs)
