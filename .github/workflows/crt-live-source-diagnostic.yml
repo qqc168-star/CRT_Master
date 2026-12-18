@@ -83,6 +83,8 @@ jobs:
                     "formal_authority":"NONE", "capital_authority":"USER_ONLY"}
           from crt_radar.diluted_equity_mnav import current_mnav_receipts
           result["issuer_capture"] = issuer_capture
+          shares_debug = json.loads((issuer_archive/"shares-capture-index.json").read_text())
+          result["shares_capture"] = {"state": shares_debug.get("state"), "reason": shares_debug.get("reason"), "errors": shares_debug.get("errors"), "observations": len(shares_debug.get("observations", []))}
           result["current_mnav"] = list(current_mnav_receipts(pack))
           result["dual_mnav_available"] = {r["asset_id"] for r in result["current_mnav"] if r["state"] == "AVAILABLE"} == {"MSTR","ASST"}
           result["etf_capture"] = etf_capture
