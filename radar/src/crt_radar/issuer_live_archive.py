@@ -110,6 +110,14 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
     except (OSError, ValueError, UnicodeError) as exc:
         shares["errors"].append({"reason":str(exc)})
     (root/"shares-capture-index.json").write_text(json.dumps(shares), encoding="utf-8")
+    try:
+        from .issuer_ratio_market_health_source import parse_strategy_ledger
+        entry, raw = _capture_strategy_html("https://www.strategy.com/ledger", directory, "ledger")
+        rows = parse_strategy_ledger(raw, source_url="https://www.strategy.com/ledger", retrieved_at_ms=entry["retrieved_at_ms"])
+        shares["ledger_probe"] = {"state": "PARSED" if rows else "EMPTY", "count": len(rows), "latest": rows[-1] if rows else None, "receipt": entry}
+    except (OSError, ValueError, UnicodeError) as exc:
+        shares["ledger_probe"] = {"state": "BLOCKED", "reason": str(exc)}
+    (root/"shares-capture-index.json").write_text(json.dumps(shares), encoding="utf-8")
     capture_mnav_quotes(root)
     result = dict(state="CAPTURE_ATTEMPTED", documents=len(manifest), failures=failures,
                   scope="BOUNDED_RECENT_FILINGS_NOT_COMPLETE_COVERAGE", action_output="NONE")
