@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 from .issuer_ratio_market_health_source import (
     ASSETS, SEC_SUBMISSIONS, _request, _document_url, _accepted_ms,
-    capture_mnav_quotes, capture_strategy_shares_archive, _LedgerTable, _plain, DATE_RE, _date_ms,
+    capture_mnav_quotes, _capture_strategy_html, STRATEGY_NOTES_URL, STRATEGY_SHARES_URLS, parse_strategy_shares,
 )
 
 def capture(root: Path, *, user_agent: str, limit: int = 12):
@@ -74,40 +74,34 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
                 failures.append(dict(asset=asset, accession=accession, stage="primary", reason=type(exc).__name__))
             time.sleep(.15)
     (folder/"manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    # Derive the cross-check from the newest retained SEC purchase table,
-    # not a remembered holding count or the shares page itself.
-    anchors = []
-    for row in manifest:
-        if row["asset"] != "MSTR" or "parent_document" in row:
-            continue
-        raw = (folder / f"MSTR-{row['accession']}.html").read_bytes()
-        parser = _LedgerTable()
-        try:
-            parser.feed(raw.decode("utf-8"))
-            dates = list(re.finditer(r"as of\s+" + DATE_RE, _plain(raw), re.I))
-            for table in parser.tables:
-                flat = " ".join(" ".join(r) for r in table)
-                if not all(x in flat for x in ("BTC Purchased", "Aggregate BTC Holdings")):
-                    continue
-                for cells in table:
-                    match = re.fullmatch(r"([\d,]+) \$ ([\d.]+) \$ ([\d,]+) ([\d,]+) \$ ([\d.]+) \$ ([\d,]+)", " ".join(c for c in cells if c))
-                    if match:
-                        # Require the holding date in the table header itself.
-                        table_dates = list(re.finditer(DATE_RE, flat, re.I))
-                        unique = sorted(set(_date_ms(d) for d in table_dates))
-                        if unique:
-                            from datetime import datetime, timezone
-                            date = datetime.fromtimestamp(unique[-1]/1000, timezone.utc).date().isoformat()
-                            anchors.append((row["accepted"], date, int(match[4].replace(",",""))))
-        except (ValueError, UnicodeError):
-            continue
-    shares = {"state":"BLOCKED","reason":"SEC_ANCHOR_UNRESOLVED"}
-    if anchors:
-        latest = max(a[0] for a in anchors)
-        candidates = {(a[1],a[2]) for a in anchors if a[0]==latest}
-        if len(candidates)==1:
-            date, btc = candidates.pop()
-            shares = capture_strategy_shares_archive(root, expected_date=date, expected_btc=btc)
+    # V0.3: retain independently dated issuer facts; do not require
+    # a matching SEC date to create a locally visible source receipt.
+    directory = root / "shares-raw"
+    directory.mkdir(exist_ok=True)
+    shares = {"state": "BLOCKED", "errors": [], "observations": []}
+    try:
+        notes, note_raw = _capture_strategy_html(STRATEGY_NOTES_URL, directory, "notes")
+        for url in STRATEGY_SHARES_URLS:
+            try:
+                entry, raw = _capture_strategy_html(url, directory, "shares")
+                rows = parse_strategy_shares(raw, note_raw, retrieved_at_ms=entry["retrieved_at_ms"])
+                shares["observations"].append((entry, rows))
+            except (OSError, ValueError, UnicodeError) as exc:
+                shares["errors"].append({"url":url,"reason":str(exc)})
+        if shares["observations"]:
+            latest = max(rows[-1]["as_of_date"] for _, rows in shares["observations"])
+            candidates = [(e,r) for e,r in shares["observations"] if r[-1]["as_of_date"]==latest]
+            if any(r[-1]!=candidates[0][1][-1] for _,r in candidates):
+                shares["reason"]="SAME_DATE_CONFLICT"
+            else:
+                entry, rows = max(candidates,key=lambda x:x[0]["retrieved_at_ms"])
+                receipt = dict(shares=entry, notes=notes, state="RESEARCH_AVAILABLE",
+                               current=rows[-1], action_output="NONE")
+                with (directory/f"retrieval-{entry['retrieved_at_ms']}-{entry['sha256']}.json").open("x") as f:
+                    json.dump(receipt,f)
+                shares["state"]="RESEARCH_AVAILABLE"
+    except (OSError, ValueError, UnicodeError) as exc:
+        shares["errors"].append({"reason":str(exc)})
     (root/"shares-capture-index.json").write_text(json.dumps(shares), encoding="utf-8")
     capture_mnav_quotes(root)
     result = dict(state="CAPTURE_ATTEMPTED", documents=len(manifest), failures=failures,
