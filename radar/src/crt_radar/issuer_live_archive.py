@@ -79,11 +79,18 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
     directory = root / "shares-raw"
     directory.mkdir(exist_ok=True)
     shares = {"state": "BLOCKED", "errors": [], "observations": []}
+    notes, note_raw = None, None
     try:
         notes, note_raw = _capture_strategy_html(STRATEGY_NOTES_URL, directory, "notes")
+    except (OSError, ValueError, UnicodeError) as exc:
+        shares["errors"].append({"url": STRATEGY_NOTES_URL, "reason": str(exc)})
+    try:
         for url in STRATEGY_SHARES_URLS:
             try:
                 entry, raw = _capture_strategy_html(url, directory, "shares")
+                if note_raw is None:
+                    shares.setdefault("unqualified_raw_captures", []).append(entry)
+                    continue
                 rows = parse_strategy_shares(raw, note_raw, retrieved_at_ms=entry["retrieved_at_ms"])
                 shares["observations"].append((entry, rows))
             except (OSError, ValueError, UnicodeError) as exc:
