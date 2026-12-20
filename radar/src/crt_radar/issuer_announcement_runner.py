@@ -1034,8 +1034,8 @@ def run_issuer_announcement_cycle(
                 previous_hash = record["record_hash"]
                 sequence += 1
         pending = sorted((e for e in events_by_id.values()
-                          if e["event_id"] not in recorded and e.get("source_type") == "SEC_FILING"),
-                         key=lambda e: (str(e.get("filing_date")), e["event_id"]), reverse=True)
+                          if e["event_id"] not in recorded and _decision_relevant_event(e)),
+                         key=lambda e: (e.get("source_type") != "SEC_FILING", str(e.get("filing_date")), e["event_id"]), reverse=True)
         recovered, failed, excluded = [], [], []
         failure_reasons = {}
         for event in pending[:historical_backfill_limit]:
@@ -1056,7 +1056,7 @@ def run_issuer_announcement_cycle(
                     recovered_event_ids=[e["event_id"] for e in recovered],
                     failed_event_ids=failed, failure_reasons=failure_reasons, excluded_event_ids=excluded,
                     unattempted_event_ids=[e["event_id"] for e in pending[historical_backfill_limit:]],
-                    coverage=coverage, scope="RECENT_REGISTRY_FILTERED_INDEX_ONLY",
+                    coverage=coverage, scope="RECENT_REGISTRY_FILTERED_OFFICIAL_SOURCES_ONLY",
                     analyst_reanalysis_requested=False, action_output="NONE",
                     external_action_authority="NONE", external_action_performed=False)
 
