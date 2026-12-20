@@ -68,6 +68,16 @@ jobs:
                                     source_gate_capture=receipt, btc_etf_archive=etf_archive,
                                     issuer_ct_archive=issuer_archive, issuer_event_ledger=ledger)
           assert "issuer_policy_history_research" in pack
+          history = pack["issuer_policy_history_research"]
+          print(json.dumps({"issuer_backfill_receipt":backfill,
+                            "history_state":history["state"],
+                            "history_count":len(history["items"]),
+                            "history_reason":history.get("reason")}, ensure_ascii=False))
+          if backfill.get("recovered_event_ids"):
+              assert history["state"] == "RESEARCH_ONLY"
+              assert set(backfill["recovered_event_ids"]) <= {
+                  row["event"]["event_id"] for row in history["items"]}
+
           def save(name, value):
               with (root/name).open("x", encoding="utf-8") as f:
                   json.dump(value, f, ensure_ascii=False, allow_nan=False)
