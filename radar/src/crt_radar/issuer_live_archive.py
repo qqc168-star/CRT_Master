@@ -35,12 +35,19 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
         eligible = sum(form in capture_forms for form in recent["form"])
         coverage[asset] = {"eligible_recent_index": eligible, "limit": limit,
                            "truncated": eligible > limit, "attempted": 0}
+        # Explicit backlog inventory: capture limits must not hide unprocessed filings.
+        candidates = [i for i, form in enumerate(recent["form"]) if form in capture_forms]
+        candidates.sort(key=lambda i: recent["acceptanceDateTime"][i], reverse=True)
+        pending = candidates[limit:]
+        coverage[asset]["unattempted_filings"] = [
+            {"accession": recent["accessionNumber"][i], "form": recent["form"][i],
+             "accepted": recent["acceptanceDateTime"][i]}
+            for i in pending
+        ]
+        coverage[asset]["historical_index_files"] = json.loads(raw)["filings"].get("files", [])
         count = 0
-        for i, form in enumerate(recent["form"]):
-            if form not in capture_forms:
-                continue
-            if count >= limit:
-                break
+        for i in candidates[:limit]:
+            form = recent["form"][i]
             count += 1
             coverage[asset]["attempted"] = count
             coverage[asset]["capture_forms"] = sorted(capture_forms)
