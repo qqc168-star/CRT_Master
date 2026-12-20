@@ -902,6 +902,7 @@ def run_issuer_announcement_cycle(
     ledger_path: str | Path,
     now_ms: int | None = None,
     fetcher: Callable[..., tuple[bytes, str, str]] | None = None,
+    historical_backfill_limit: int | None = None,
 ) -> dict[str, Any]:
     _validate_registry(registry)
     observed_at_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
@@ -1010,6 +1011,52 @@ def run_issuer_announcement_cycle(
                 "reason": f"{type(exc).__name__}: {exc}",
                 "source_url": press_url,
             })
+
+    if historical_backfill_limit is not None:
+        if type(historical_backfill_limit) is not int or historical_backfill_limit <= 0:
+            raise ValueError("Positive historical backfill limit required")
+        # Separate historical recovery from live notification and seen-state mutation.
+        ledger_target = Path(ledger_path)
+        recorded = set()
+        previous_hash = ZERO_HASH
+        sequence = 0
+        if ledger_target.exists():
+            for line in ledger_target.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                payload = {k: v for k, v in record.items() if k != "record_hash"}
+                if (record.get("previous_record_hash") != previous_hash
+                        or record.get("sequence") != sequence + 1
+                        or record.get("record_hash") != _canonical_hash(payload)):
+                    raise IssuerAnnouncementError("issuer event ledger chain invalid")
+                recorded.add(record["event"]["event_id"])
+                previous_hash = record["record_hash"]
+                sequence += 1
+        pending = sorted((e for e in events_by_id.values()
+                          if e["event_id"] not in recorded and e.get("source_type") == "SEC_FILING"),
+                         key=lambda e: (str(e.get("filing_date")), e["event_id"]), reverse=True)
+        recovered, failed, excluded = [], [], []
+        for event in pending[:historical_backfill_limit]:
+            issuer = next(row for row in registry["issuers"] if row["issuer_id"] == event["issuer_id"])
+            try:
+                enriched = _enrich_new_event(event, issuer, fetcher=active_fetcher,
+                    observed_at_ms=observed_at_ms, timeout_seconds=timeout_seconds,
+                    maximum_response_bytes=maximum_response_bytes, material_keywords=material_keywords)
+                if _decision_relevant_event(enriched):
+                    recovered.append(enriched)
+                else:
+                    excluded.append(event["event_id"])
+            except IssuerAnnouncementError:
+                failed.append(event["event_id"])
+        _append_ledger(ledger_target, recovered, observed_at_ms)
+        return dict(state="HISTORICAL_BACKFILL_ATTEMPTED", observed_at_ms=observed_at_ms,
+                    recovered_event_ids=[e["event_id"] for e in recovered],
+                    failed_event_ids=failed, excluded_event_ids=excluded,
+                    unattempted_event_ids=[e["event_id"] for e in pending[historical_backfill_limit:]],
+                    coverage=coverage, scope="RECENT_REGISTRY_FILTERED_INDEX_ONLY",
+                    analyst_reanalysis_requested=False, action_output="NONE",
+                    external_action_authority="NONE", external_action_performed=False)
 
     state_target = Path(state_path)
     previous_state = _load_state(state_target)
@@ -1375,6 +1422,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--ledger", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--historical-backfill-limit", type=int)
     args = parser.parse_args(argv)
 
     registry = load_registry(args.registry)
@@ -1382,9 +1430,10 @@ def main(argv: list[str] | None = None) -> int:
         registry,
         state_path=args.state,
         ledger_path=args.ledger,
+        historical_backfill_limit=args.historical_backfill_limit,
     )
     _write_json_atomic(args.output, result)
-    print(_console_json(result))
+    print(json.dumps(result, ensure_ascii=False) if args.historical_backfill_limit is not None else _console_json(result))
     return 0
 
 
