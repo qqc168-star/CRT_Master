@@ -77,6 +77,17 @@ jobs:
               assert history["state"] == "RESEARCH_ONLY"
               assert set(backfill["recovered_event_ids"]) <= {
                   row["event"]["event_id"] for row in history["items"]}
+              # Public research receipt: expose actual recovered facts to the
+              # analyst without manufacturing a live wake or formal qualification.
+              for row in history["items"]:
+                  event = row["event"]
+                  print("ISSUER_RESEARCH_EVENT " + json.dumps({
+                      key: event.get(key) for key in (
+                          "event_id", "title", "source_url", "document_url",
+                          "filing_date", "accepted_at", "document_evidence_hash",
+                          "policy_stage", "decision_excerpt", "normalized_facts")
+                  }, ensure_ascii=False))
+
 
           def save(name, value):
               with (root/name).open("x", encoding="utf-8") as f:
