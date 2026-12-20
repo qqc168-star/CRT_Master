@@ -878,14 +878,15 @@ def _append_ledger(path: Path, events: list[dict[str, Any]], detected_at_ms: int
                         or record.get("sequence") != sequence + 1
                         or record.get("record_hash") != _canonical_hash(payload)):
                     raise IssuerAnnouncementError("issuer event ledger chain invalid")
-                recorded_ids.add(record["event"]["event_id"])
+                recorded_ids.add((record["event"]["event_id"], record["event"].get("document_evidence_hash")))
                 previous_hash = record["record_hash"]
                 sequence += 1
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         for event in sorted(events, key=lambda row: (str(row.get("filing_date")), row["event_id"])):
-            if event["event_id"] in recorded_ids:
+            revision_key = (event["event_id"], event.get("document_evidence_hash"))
+            if revision_key in recorded_ids:
                 continue
-            recorded_ids.add(event["event_id"])
+            recorded_ids.add(revision_key)
             sequence += 1
             record = {
                 "schema_version": LEDGER_SCHEMA,
