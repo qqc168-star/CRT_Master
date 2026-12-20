@@ -854,6 +854,7 @@ def _append_ledger(path: Path, events: list[dict[str, Any]], detected_at_ms: int
     path.parent.mkdir(parents=True, exist_ok=True)
     previous_hash = ZERO_HASH
     sequence = 0
+    recorded_ids = set()
     if path.exists():
         lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         if lines:
@@ -861,10 +862,21 @@ def _append_ledger(path: Path, events: list[dict[str, Any]], detected_at_ms: int
                 tail = json.loads(lines[-1])
             except json.JSONDecodeError as exc:
                 raise IssuerAnnouncementError("issuer event ledger tail invalid") from exc
-            previous_hash = str(tail.get("record_hash"))
-            sequence = int(tail.get("sequence", 0))
+            for line in lines:
+                record = json.loads(line)
+                payload = {k: v for k, v in record.items() if k != "record_hash"}
+                if (record.get("previous_record_hash") != previous_hash
+                        or record.get("sequence") != sequence + 1
+                        or record.get("record_hash") != _canonical_hash(payload)):
+                    raise IssuerAnnouncementError("issuer event ledger chain invalid")
+                recorded_ids.add(record["event"]["event_id"])
+                previous_hash = record["record_hash"]
+                sequence += 1
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         for event in sorted(events, key=lambda row: (str(row.get("filing_date")), row["event_id"])):
+            if event["event_id"] in recorded_ids:
+                continue
+            recorded_ids.add(event["event_id"])
             sequence += 1
             record = {
                 "schema_version": LEDGER_SCHEMA,
@@ -1110,8 +1122,8 @@ def run_issuer_announcement_cycle(
         "external_action_performed": False,
     }
     state_payload["state_hash"] = _canonical_hash(state_payload)
-    _write_json_atomic(state_target, state_payload)
     _append_ledger(Path(ledger_path), new_events, observed_at_ms)
+    _write_json_atomic(state_target, state_payload)
 
     result = {
         "schema_version": OUTPUT_SCHEMA,
