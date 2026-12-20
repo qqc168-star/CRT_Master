@@ -1319,7 +1319,17 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                         for match in list(re.finditer(pattern, governance_text, re.I))[:3]:
                             governance_candidates.append(dict(topic=topic,
                                 excerpt=governance_text[max(0, match.start()-180):match.end()+180],
-                                state="SEMANTIC_REVIEW_REQUIRED"))
+                                state="SEMANTIC_REVIEW_REQUIRED",
+                                lifecycle={
+                                    "state": "UNCONFIRMED",
+                                    "disclosed_at_ms": disclosed,
+                                    "locally_visible_at_ms": retrieved,
+                                    "effective_from": None,
+                                    "effective_to": None,
+                                    "supersedes": None,
+                                    "policy_identity": None,
+                                    "reason": "EFFECTIVE_TERMS_AND_REVISION_CHAIN_NOT_ADJUDICATED",
+                                }))
                     outputs[asset]["source_binding"]["observations"].append(dict(
                         governance_candidates=governance_candidates,
                         claim="GOVERNANCE_DOCUMENT_IDENTITY_VERIFIED",
