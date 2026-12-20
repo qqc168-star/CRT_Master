@@ -29,17 +29,21 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
         except Exception as exc:
             failures.append(dict(asset=asset, stage="index", reason=type(exc).__name__))
             continue
-        eligible = sum(form in spec["forms"] for form in recent["form"])
+        # Governance capture is broader than the valuation parser's admitted forms.
+        governance_forms = {"10-Q", "10-K", "10-Q/A", "10-K/A", "DEF 14A", "DEFA14A", "4", "4/A", "S-3", "S-3/A", "424B2", "424B3", "424B5", "FWP"}
+        capture_forms = spec["forms"] | governance_forms
+        eligible = sum(form in capture_forms for form in recent["form"])
         coverage[asset] = {"eligible_recent_index": eligible, "limit": limit,
                            "truncated": eligible > limit, "attempted": 0}
         count = 0
         for i, form in enumerate(recent["form"]):
-            if form not in spec["forms"]:
+            if form not in capture_forms:
                 continue
             if count >= limit:
                 break
             count += 1
             coverage[asset]["attempted"] = count
+            coverage[asset]["capture_forms"] = sorted(capture_forms)
             accession = recent["accessionNumber"][i]
             primary = recent["primaryDocument"][i]
             accepted = recent["acceptanceDateTime"][i]
@@ -51,7 +55,7 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
                 now = int(time.time()*1000)
                 if not 0 < _accepted_ms(accepted) <= index_time <= now:
                     raise ValueError("SEC_CLOCK_INVALID")
-                row = dict(asset=asset, accession=accession, primary=primary,
+                row = dict(asset=asset, accession=accession, primary=primary, form=form,
                            accepted=accepted, source_url=url, retrieved_at_ms=now,
                            raw_sha256=retain(f"{asset}-{accession}.html", raw),
                            issuer_index_raw_sha256=digest,
