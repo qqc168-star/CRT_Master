@@ -60,7 +60,8 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
                 links = set(re.findall(r"""href\s*=\s*["']([^"']+)["']""", raw.decode("utf-8"), re.I))
                 for link in sorted(links):
                     name = link.rsplit("/",1)[-1]
-                    allowed = (asset == "MSTR" and name == "mstr-ex99_1.htm") or (asset == "ASST" and re.fullmatch(r"(?:exhibit10[12]-[A-Za-z0-9_-]+|dp\d+_ex9901)\.htm", name))
+                    # Capture same-accession HTML attachments without issuer-specific filename assumptions.
+                    allowed = bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.html?", name, re.I)) and name != primary
                     target = _document_url(spec["cik"], accession, name)
                     if not allowed or urljoin(url, link) != target:
                         continue
