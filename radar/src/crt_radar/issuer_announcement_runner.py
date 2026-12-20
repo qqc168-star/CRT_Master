@@ -1037,6 +1037,7 @@ def run_issuer_announcement_cycle(
                           if e["event_id"] not in recorded and e.get("source_type") == "SEC_FILING"),
                          key=lambda e: (str(e.get("filing_date")), e["event_id"]), reverse=True)
         recovered, failed, excluded = [], [], []
+        failure_reasons = {}
         for event in pending[:historical_backfill_limit]:
             issuer = next(row for row in registry["issuers"] if row["issuer_id"] == event["issuer_id"])
             try:
@@ -1047,12 +1048,13 @@ def run_issuer_announcement_cycle(
                     recovered.append(enriched)
                 else:
                     excluded.append(event["event_id"])
-            except IssuerAnnouncementError:
+            except IssuerAnnouncementError as exc:
                 failed.append(event["event_id"])
+                failure_reasons[event["event_id"]] = str(exc)
         _append_ledger(ledger_target, recovered, observed_at_ms)
         return dict(state="HISTORICAL_BACKFILL_ATTEMPTED", observed_at_ms=observed_at_ms,
                     recovered_event_ids=[e["event_id"] for e in recovered],
-                    failed_event_ids=failed, excluded_event_ids=excluded,
+                    failed_event_ids=failed, failure_reasons=failure_reasons, excluded_event_ids=excluded,
                     unattempted_event_ids=[e["event_id"] for e in pending[historical_backfill_limit:]],
                     coverage=coverage, scope="RECENT_REGISTRY_FILTERED_INDEX_ONLY",
                     analyst_reanalysis_requested=False, action_output="NONE",
