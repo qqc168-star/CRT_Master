@@ -1355,7 +1355,10 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 from .issuer_announcement_runner import load_registry, default_registry_path, parse_sec_submissions
                 if not re.fullmatch(r"[0-9a-f]{64}", str(item.get("issuer_index_raw_sha256", ""))):
                     raise ValueError("SEC_DOCUMENT_CIK_MISMATCH")
-                index_raw = (root / "sec-disclosures" / f"{asset}-submissions.json").read_bytes()
+                index_folder = root / "sec-disclosures"
+                versioned_index = index_folder / f"{asset}-submissions-{item['issuer_index_raw_sha256']}.json"
+                index_path = versioned_index if versioned_index.exists() else index_folder / f"{asset}-submissions.json"
+                index_raw = index_path.read_bytes()
                 index_digest = hashlib.sha256(index_raw).hexdigest()
                 if index_digest != item.get("issuer_index_raw_sha256"):
                     raise ValueError("SEC_ISSUER_INDEX_HASH_MISMATCH")
