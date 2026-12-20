@@ -48,7 +48,8 @@
     "preferred",
     "reserve policy",
     "monetization",
-    "yield"
+    "yield",
+    "sats"
   ],
   "issuers": [
     {
@@ -97,7 +98,8 @@
       "cik": "0001920406",
       "symbols": [
         "ASST",
-        "SATA"
+        "SATA",
+        "SATS"
       ],
       "position_relevance": [
         "STRC_CORPORATE_HOLDER",

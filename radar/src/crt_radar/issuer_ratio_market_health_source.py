@@ -1285,7 +1285,9 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
             if parent is not None:
                 parent_rows = [r for r in manifest if r.get("asset") == asset and r.get("accession") == accession
                     and r.get("primary") == parent.get("primary") and r.get("parent_document") is None] if isinstance(parent, dict) else []
-                permitted = ((asset == "MSTR" and primary == "mstr-ex99_1.htm")
+                # Document identity is distinct from admission to valuation calculations.
+                permitted = bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.html?", primary, re.I))
+                legacy_semantic_admission = ((asset == "MSTR" and primary == "mstr-ex99_1.htm")
                     or (asset == "ASST" and re.fullmatch(r"(?:exhibit10[12]-[A-Za-z0-9_-]+|dp\d+_ex9901)\.htm", primary)))
                 if not permitted or len(parent_rows) != 1:
                     raise ValueError("SEC_EXHIBIT_PARENT_UNBOUND")
@@ -1304,6 +1306,42 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                     raise ValueError("SEC_EXHIBIT_PARENT_PROOF_INVALID")
                 parent_evidence = dict(source_url=parent_url, raw_sha256=parent_hash, retrieval_time=parent_time)
                 retrieved = max(retrieved, parent_time)
+                if not legacy_semantic_admission:
+                    governance_text = _plain(raw)
+                    # Discovery only: retain exact excerpts, never infer active policy or award amounts.
+                    patterns = {
+                        "MANAGEMENT_INCENTIVE": r"\b(?:bitcoin yield|performance stock units?|short.term incentive|compensation committee|total shareholder return)\b",
+                        "CAPITAL_POLICY": r"\b(?:amplification ratio|leverage target|capital allocation|financing policy|issuance restriction)\b",
+                        "PAYMENT_TERMS": r"\b(?:dividend rate|liquidation preference|redemption|payment obligation)\b",
+                    }
+                    governance_candidates = []
+                    for topic, pattern in patterns.items():
+                        for match in list(re.finditer(pattern, governance_text, re.I))[:3]:
+                            governance_candidates.append(dict(topic=topic,
+                                excerpt=governance_text[max(0, match.start()-180):match.end()+180],
+                                state="SEMANTIC_REVIEW_REQUIRED",
+                                lifecycle={
+                                    "state": "UNCONFIRMED",
+                                    "disclosed_at_ms": disclosed,
+                                    "locally_visible_at_ms": retrieved,
+                                    "effective_from": None,
+                                    "effective_to": None,
+                                    "supersedes": None,
+                                    "policy_identity": None,
+                                    "reason": "EFFECTIVE_TERMS_AND_REVISION_CHAIN_NOT_ADJUDICATED",
+                                }))
+                    outputs[asset]["source_binding"]["observations"].append(dict(
+                        governance_candidates=governance_candidates,
+                        claim="GOVERNANCE_DOCUMENT_IDENTITY_VERIFIED",
+                        observation_id=accession + ":" + primary,
+                        source_ref=expected + "#sha256=" + digest,
+                        raw_sha256=digest, disclosure_time=disclosed,
+                        retrieval_time=retrieved, parent_document=parent_evidence,
+                        active_for_calculation=False,
+                        evidence_qualification="RESEARCH_ONLY",
+                        reason="GOVERNANCE_SEMANTIC_REVIEW_REQUIRED"))
+                    block(asset, claim + ":" + primary, "GOVERNANCE_SEMANTIC_REVIEW_REQUIRED")
+                    continue
             identity = (asset, accession, primary if parent is not None else "PRIMARY")
             if identity in seen:
                 raise ValueError("DUPLICATE_ACCESSION_REQUIRES_REVIEW")
@@ -1317,7 +1355,10 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 from .issuer_announcement_runner import load_registry, default_registry_path, parse_sec_submissions
                 if not re.fullmatch(r"[0-9a-f]{64}", str(item.get("issuer_index_raw_sha256", ""))):
                     raise ValueError("SEC_DOCUMENT_CIK_MISMATCH")
-                index_raw = (root / "sec-disclosures" / f"{asset}-submissions.json").read_bytes()
+                index_folder = root / "sec-disclosures"
+                versioned_index = index_folder / f"{asset}-submissions-{item['issuer_index_raw_sha256']}.json"
+                index_path = versioned_index if versioned_index.exists() else index_folder / f"{asset}-submissions.json"
+                index_raw = index_path.read_bytes()
                 index_digest = hashlib.sha256(index_raw).hexdigest()
                 if index_digest != item.get("issuer_index_raw_sha256"):
                     raise ValueError("SEC_ISSUER_INDEX_HASH_MISMATCH")

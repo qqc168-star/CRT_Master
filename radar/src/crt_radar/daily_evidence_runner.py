@@ -656,6 +656,7 @@ def run_daily_evidence(
     qualified_equity_daily_source: dict[str, Any] | None = None,
     issuer_ratio_observation: dict[str, Any] | None = None,
     issuer_announcement_wake: dict[str, Any] | None = None,
+    issuer_event_ledger: str | Path | None = None,
     institutional_flow_context: dict[str, Any] | None = None,
     previous_season_transition_overlay: dict[str, Any] | None = None,
     season_transition_replay_context: dict[str, Any] | None = None,
@@ -865,6 +866,7 @@ def run_daily_evidence(
         qualified_equity_daily_source=qualified_equity_daily_source,
         issuer_ratio_observation=issuer_ratio_observation,
         issuer_announcement_wake=issuer_announcement_wake,
+        issuer_event_ledger=issuer_event_ledger,
         institutional_flow_context=institutional_flow_context,
         previous_season_transition_overlay=previous_season_transition_overlay,
         season_transition_replay_context=season_transition_replay_context,
@@ -1203,6 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Read-only retained official SEC archive; four-clock CT binding, no collection.")
     parser.add_argument("--capture-mnav-quotes", action="store_true",
                         help="Retain fresh MSTR, ASST and BTC-USD charts in the issuer archive before valuation.")
+    parser.add_argument("--issuer-event-ledger", type=Path, help="Verified historical issuer ledger; research context only.")
     args = parser.parse_args(argv)
     if args.capture_mnav_quotes and args.issuer_ct_archive is None:
         parser.error("--capture-mnav-quotes requires --issuer-ct-archive")
@@ -1399,6 +1402,7 @@ def main(argv: list[str] | None = None) -> int:
         qualified_equity_daily_source=qualified_equity_daily_source,
         issuer_ratio_observation=issuer_observation,
         issuer_announcement_wake=issuer_announcement,
+        issuer_event_ledger=args.issuer_event_ledger,
         institutional_flow_context=institutional_flow_context,
         previous_season_transition_overlay=(
             previous_season_transition_overlay

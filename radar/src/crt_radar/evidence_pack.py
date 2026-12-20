@@ -391,6 +391,7 @@ def build_evidence_pack(
     qualified_equity_daily_source: dict[str, Any] | None = None,
     issuer_ratio_observation: dict[str, Any] | None = None,
     issuer_announcement_wake: dict[str, Any] | None = None,
+    issuer_event_ledger: str | Path | None = None,
     premarket_live_market_handoff: dict[str, Any] | None = None,
     premarket_battle_map: dict[str, Any] | None = None,
     institutional_flow_context: dict[str, Any] | None = None,
@@ -713,5 +714,35 @@ def build_evidence_pack(
         )
     if btc_etf_archive is not None:
         add_btc_etf_evidence(pack, btc_etf_archive)
+    if issuer_event_ledger is not None:
+        from .issuer_announcement_runner import _canonical_hash, ZERO_HASH
+        historical = []
+        previous_hash = ZERO_HASH
+        sequence = 0
+        try:
+            for line in Path(issuer_event_ledger).read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                material = {k: v for k, v in record.items() if k != "record_hash"}
+                if (record.get("previous_record_hash") != previous_hash
+                        or record.get("sequence") != sequence + 1
+                        or record.get("record_hash") != _canonical_hash(material)):
+                    raise ValueError("ISSUER_LEDGER_CHAIN_INVALID")
+                previous_hash = record["record_hash"]
+                sequence += 1
+                detected = record["detected_at_ms"]
+                if type(detected) is not int or not 0 < detected <= generated_at:
+                    raise ValueError("ISSUER_LEDGER_VISIBILITY_INVALID")
+                historical.append({"event": record["event"], "record_hash": previous_hash,
+                    "detected_at_ms": detected, "policy_state": "UNCONFIRMED",
+                    "active_for_calculation": False})
+            pack["issuer_policy_history_research"] = {
+                "state": "RESEARCH_ONLY", "items": historical,
+                "coverage_state": "UNVERIFIED", "action_output": "NONE"}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            pack["issuer_policy_history_research"] = {
+                "state": "BLOCKED", "items": [], "reason": str(exc),
+                "coverage_state": "UNVERIFIED", "action_output": "NONE"}
     pack["evidence_pack_hash"] = _sha256(pack)
     return pack

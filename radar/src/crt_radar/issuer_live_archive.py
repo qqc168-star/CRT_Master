@@ -14,6 +14,7 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
     folder = root / "sec-disclosures"
     folder.mkdir(parents=True, exist_ok=False)
     manifest, failures = [], []
+    coverage = {}
     def retain(name, raw):
         (folder / name).write_bytes(raw)
         return hashlib.sha256(raw).hexdigest()
@@ -22,19 +23,35 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
             raw = _request(f"{SEC_SUBMISSIONS}/CIK{spec['cik']}.json", user_agent)
             index_time = int(time.time()*1000)
             digest = retain(f"{asset}-submissions.json", raw)
+            retain(f"{asset}-submissions-{digest}.json", raw)
             recent = json.loads(raw)["filings"]["recent"]
             if str(json.loads(raw)["cik"]).zfill(10) != spec["cik"]:
                 raise ValueError("SEC_INDEX_CIK_MISMATCH")
         except Exception as exc:
             failures.append(dict(asset=asset, stage="index", reason=type(exc).__name__))
             continue
+        # Governance capture is broader than the valuation parser's admitted forms.
+        governance_forms = {"10-Q", "10-K", "10-Q/A", "10-K/A", "DEF 14A", "DEFA14A", "4", "4/A", "S-3", "S-3/A", "424B2", "424B3", "424B5", "FWP"}
+        capture_forms = spec["forms"] | governance_forms
+        eligible = sum(form in capture_forms for form in recent["form"])
+        coverage[asset] = {"eligible_recent_index": eligible, "limit": limit,
+                           "truncated": eligible > limit, "attempted": 0}
+        # Explicit backlog inventory: capture limits must not hide unprocessed filings.
+        candidates = [i for i, form in enumerate(recent["form"]) if form in capture_forms]
+        candidates.sort(key=lambda i: recent["acceptanceDateTime"][i], reverse=True)
+        pending = candidates[limit:]
+        coverage[asset]["unattempted_filings"] = [
+            {"accession": recent["accessionNumber"][i], "form": recent["form"][i],
+             "accepted": recent["acceptanceDateTime"][i]}
+            for i in pending
+        ]
+        coverage[asset]["historical_index_files"] = json.loads(raw)["filings"].get("files", [])
         count = 0
-        for i, form in enumerate(recent["form"]):
-            if form not in spec["forms"]:
-                continue
-            if count >= limit:
-                break
+        for i in candidates[:limit]:
+            form = recent["form"][i]
             count += 1
+            coverage[asset]["attempted"] = count
+            coverage[asset]["capture_forms"] = sorted(capture_forms)
             accession = recent["accessionNumber"][i]
             primary = recent["primaryDocument"][i]
             accepted = recent["acceptanceDateTime"][i]
@@ -46,7 +63,7 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
                 now = int(time.time()*1000)
                 if not 0 < _accepted_ms(accepted) <= index_time <= now:
                     raise ValueError("SEC_CLOCK_INVALID")
-                row = dict(asset=asset, accession=accession, primary=primary,
+                row = dict(asset=asset, accession=accession, primary=primary, form=form,
                            accepted=accepted, source_url=url, retrieved_at_ms=now,
                            raw_sha256=retain(f"{asset}-{accession}.html", raw),
                            issuer_index_raw_sha256=digest,
@@ -55,7 +72,8 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
                 links = set(re.findall(r"""href\s*=\s*["']([^"']+)["']""", raw.decode("utf-8"), re.I))
                 for link in sorted(links):
                     name = link.rsplit("/",1)[-1]
-                    allowed = (asset == "MSTR" and name == "mstr-ex99_1.htm") or (asset == "ASST" and re.fullmatch(r"(?:exhibit10[12]-[A-Za-z0-9_-]+|dp\d+_ex9901)\.htm", name))
+                    # Capture same-accession HTML attachments without issuer-specific filename assumptions.
+                    allowed = bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.html?", name, re.I)) and name != primary
                     target = _document_url(spec["cik"], accession, name)
                     if not allowed or urljoin(url, link) != target:
                         continue
@@ -120,6 +138,8 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
     (root/"shares-capture-index.json").write_text(json.dumps(shares), encoding="utf-8")
     capture_mnav_quotes(root)
     result = dict(state="CAPTURE_ATTEMPTED", documents=len(manifest), failures=failures,
-                  scope="BOUNDED_RECENT_FILINGS_NOT_COMPLETE_COVERAGE", action_output="NONE")
+                  scope="BOUNDED_RECENT_FILINGS_NOT_COMPLETE_COVERAGE", action_output="NONE",
+                  coverage=coverage, event_window_state="NOT_VERIFIED",
+                  event_window_reason="NO_LAST_SUCCESS_WATERMARK")
     (root/"capture-index.json").write_text(json.dumps(result), encoding="utf-8")
     return result

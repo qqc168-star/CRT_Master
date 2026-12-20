@@ -398,9 +398,18 @@ class _DocumentTextParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self._ignored_tags: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style", "noscript"}:
+            self._ignored_tags.append(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._ignored_tags and self._ignored_tags[-1] == tag:
+            self._ignored_tags.pop()
 
     def handle_data(self, data: str) -> None:
-        if data:
+        if data and not self._ignored_tags:
             self.parts.append(data)
 
 
@@ -854,6 +863,7 @@ def _append_ledger(path: Path, events: list[dict[str, Any]], detected_at_ms: int
     path.parent.mkdir(parents=True, exist_ok=True)
     previous_hash = ZERO_HASH
     sequence = 0
+    recorded_ids = set()
     if path.exists():
         lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         if lines:
@@ -861,10 +871,22 @@ def _append_ledger(path: Path, events: list[dict[str, Any]], detected_at_ms: int
                 tail = json.loads(lines[-1])
             except json.JSONDecodeError as exc:
                 raise IssuerAnnouncementError("issuer event ledger tail invalid") from exc
-            previous_hash = str(tail.get("record_hash"))
-            sequence = int(tail.get("sequence", 0))
+            for line in lines:
+                record = json.loads(line)
+                payload = {k: v for k, v in record.items() if k != "record_hash"}
+                if (record.get("previous_record_hash") != previous_hash
+                        or record.get("sequence") != sequence + 1
+                        or record.get("record_hash") != _canonical_hash(payload)):
+                    raise IssuerAnnouncementError("issuer event ledger chain invalid")
+                recorded_ids.add((record["event"]["event_id"], record["event"].get("document_evidence_hash")))
+                previous_hash = record["record_hash"]
+                sequence += 1
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         for event in sorted(events, key=lambda row: (str(row.get("filing_date")), row["event_id"])):
+            revision_key = (event["event_id"], event.get("document_evidence_hash"))
+            if revision_key in recorded_ids:
+                continue
+            recorded_ids.add(revision_key)
             sequence += 1
             record = {
                 "schema_version": LEDGER_SCHEMA,
@@ -890,6 +912,7 @@ def run_issuer_announcement_cycle(
     ledger_path: str | Path,
     now_ms: int | None = None,
     fetcher: Callable[..., tuple[bytes, str, str]] | None = None,
+    historical_backfill_limit: int | None = None,
 ) -> dict[str, Any]:
     _validate_registry(registry)
     observed_at_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
@@ -998,6 +1021,54 @@ def run_issuer_announcement_cycle(
                 "reason": f"{type(exc).__name__}: {exc}",
                 "source_url": press_url,
             })
+
+    if historical_backfill_limit is not None:
+        if type(historical_backfill_limit) is not int or historical_backfill_limit <= 0:
+            raise ValueError("Positive historical backfill limit required")
+        # Separate historical recovery from live notification and seen-state mutation.
+        ledger_target = Path(ledger_path)
+        recorded = set()
+        previous_hash = ZERO_HASH
+        sequence = 0
+        if ledger_target.exists():
+            for line in ledger_target.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                payload = {k: v for k, v in record.items() if k != "record_hash"}
+                if (record.get("previous_record_hash") != previous_hash
+                        or record.get("sequence") != sequence + 1
+                        or record.get("record_hash") != _canonical_hash(payload)):
+                    raise IssuerAnnouncementError("issuer event ledger chain invalid")
+                recorded.add(record["event"]["event_id"])
+                previous_hash = record["record_hash"]
+                sequence += 1
+        pending = sorted((e for e in events_by_id.values()
+                          if e["event_id"] not in recorded and _decision_relevant_event(e)),
+                         key=lambda e: (e.get("source_type") != "SEC_FILING", str(e.get("filing_date")), e["event_id"]), reverse=True)
+        recovered, failed, excluded = [], [], []
+        failure_reasons = {}
+        for event in pending[:historical_backfill_limit]:
+            issuer = next(row for row in registry["issuers"] if row["issuer_id"] == event["issuer_id"])
+            try:
+                enriched = _enrich_new_event(event, issuer, fetcher=active_fetcher,
+                    observed_at_ms=observed_at_ms, timeout_seconds=timeout_seconds,
+                    maximum_response_bytes=maximum_response_bytes, material_keywords=material_keywords)
+                if _decision_relevant_event(enriched):
+                    recovered.append(enriched)
+                else:
+                    excluded.append(event["event_id"])
+            except IssuerAnnouncementError as exc:
+                failed.append(event["event_id"])
+                failure_reasons[event["event_id"]] = str(exc)
+        _append_ledger(ledger_target, recovered, observed_at_ms)
+        return dict(state="HISTORICAL_BACKFILL_ATTEMPTED", observed_at_ms=observed_at_ms,
+                    recovered_event_ids=[e["event_id"] for e in recovered],
+                    failed_event_ids=failed, failure_reasons=failure_reasons, excluded_event_ids=excluded,
+                    unattempted_event_ids=[e["event_id"] for e in pending[historical_backfill_limit:]],
+                    coverage=coverage, scope="RECENT_REGISTRY_FILTERED_OFFICIAL_SOURCES_ONLY",
+                    analyst_reanalysis_requested=False, action_output="NONE",
+                    external_action_authority="NONE", external_action_performed=False)
 
     state_target = Path(state_path)
     previous_state = _load_state(state_target)
@@ -1110,8 +1181,8 @@ def run_issuer_announcement_cycle(
         "external_action_performed": False,
     }
     state_payload["state_hash"] = _canonical_hash(state_payload)
-    _write_json_atomic(state_target, state_payload)
     _append_ledger(Path(ledger_path), new_events, observed_at_ms)
+    _write_json_atomic(state_target, state_payload)
 
     result = {
         "schema_version": OUTPUT_SCHEMA,
@@ -1363,6 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--ledger", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--historical-backfill-limit", type=int)
     args = parser.parse_args(argv)
 
     registry = load_registry(args.registry)
@@ -1370,9 +1442,10 @@ def main(argv: list[str] | None = None) -> int:
         registry,
         state_path=args.state,
         ledger_path=args.ledger,
+        historical_backfill_limit=args.historical_backfill_limit,
     )
     _write_json_atomic(args.output, result)
-    print(_console_json(result))
+    print(json.dumps(result, ensure_ascii=False) if args.historical_backfill_limit is not None else _console_json(result))
     return 0
 
 
