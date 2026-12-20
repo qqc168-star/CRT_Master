@@ -1269,6 +1269,16 @@ def build_minimized_bridge_payload(
         payload["issuer_ratio_observation"] = compact_issuer_ratio_observation(
             pack["issuer_ratio_observation"], generated_at_ms=pack["generated_at_ms"],
         )
+    if full_decision and "issuer_policy_history_research" in pack:
+        history = pack["issuer_policy_history_research"]
+        payload["issuer_policy_history_research"] = deepcopy(history)
+        payload["analysis_contract"]["issuer_policy_history_requirement"] = (
+            "Review historical issuer evidence for management incentives, financing policy, "
+            "payment obligations and common equity economics. Distinguish disclosure from "
+            "effectiveness and supersession; unconfirmed policies are research only. "
+            "Explain implications, competing hypotheses and missing evidence; do not "
+            "promote historical facts to current valuation or automatic capital action."
+        )
     if full_decision:
         payload["analysis_contract"]["delivery_scope"] = "FULL_DECISION_OFFLINE"
     _assert_bridge_privacy(payload)
