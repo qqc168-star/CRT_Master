@@ -23,6 +23,7 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
             raw = _request(f"{SEC_SUBMISSIONS}/CIK{spec['cik']}.json", user_agent)
             index_time = int(time.time()*1000)
             digest = retain(f"{asset}-submissions.json", raw)
+            retain(f"{asset}-submissions-{digest}.json", raw)
             recent = json.loads(raw)["filings"]["recent"]
             if str(json.loads(raw)["cik"]).zfill(10) != spec["cik"]:
                 raise ValueError("SEC_INDEX_CIK_MISMATCH")
