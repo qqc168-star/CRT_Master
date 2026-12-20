@@ -19,7 +19,15 @@
     "S-3",
     "EFFECT",
     "DEF 14A",
-    "PRE 14A"
+    "PRE 14A",
+    "8-K/A",
+    "10-Q/A",
+    "10-K/A",
+    "S-1/A",
+    "S-3/A",
+    "DEFA14A",
+    "4",
+    "4/A"
   ],
   "material_title_keywords": [
     "strc",
@@ -48,7 +56,18 @@
     "preferred",
     "reserve policy",
     "monetization",
-    "yield"
+    "yield",
+    "sats",
+    "bitcoin yield",
+    "performance stock unit",
+    "short-term incentive",
+    "compensation committee",
+    "total shareholder return",
+    "amplification ratio",
+    "leverage target",
+    "capital allocation",
+    "liquidation preference",
+    "redemption"
   ],
   "issuers": [
     {
@@ -97,7 +116,8 @@
       "cik": "0001920406",
       "symbols": [
         "ASST",
-        "SATA"
+        "SATA",
+        "SATS"
       ],
       "position_relevance": [
         "STRC_CORPORATE_HOLDER",
