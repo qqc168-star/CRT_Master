@@ -1307,7 +1307,21 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 parent_evidence = dict(source_url=parent_url, raw_sha256=parent_hash, retrieval_time=parent_time)
                 retrieved = max(retrieved, parent_time)
                 if not legacy_semantic_admission:
+                    governance_text = _plain(raw)
+                    # Discovery only: retain exact excerpts, never infer active policy or award amounts.
+                    patterns = {
+                        "MANAGEMENT_INCENTIVE": r"\b(?:bitcoin yield|performance stock units?|short.term incentive|compensation committee|total shareholder return)\b",
+                        "CAPITAL_POLICY": r"\b(?:amplification ratio|leverage target|capital allocation|financing policy|issuance restriction)\b",
+                        "PAYMENT_TERMS": r"\b(?:dividend rate|liquidation preference|redemption|payment obligation)\b",
+                    }
+                    governance_candidates = []
+                    for topic, pattern in patterns.items():
+                        for match in list(re.finditer(pattern, governance_text, re.I))[:3]:
+                            governance_candidates.append(dict(topic=topic,
+                                excerpt=governance_text[max(0, match.start()-180):match.end()+180],
+                                state="SEMANTIC_REVIEW_REQUIRED"))
                     outputs[asset]["source_binding"]["observations"].append(dict(
+                        governance_candidates=governance_candidates,
                         claim="GOVERNANCE_DOCUMENT_IDENTITY_VERIFIED",
                         observation_id=accession + ":" + primary,
                         source_ref=expected + "#sha256=" + digest,
