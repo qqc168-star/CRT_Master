@@ -398,9 +398,18 @@ class _DocumentTextParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self._ignored_tags: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style", "noscript"}:
+            self._ignored_tags.append(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._ignored_tags and self._ignored_tags[-1] == tag:
+            self._ignored_tags.pop()
 
     def handle_data(self, data: str) -> None:
-        if data:
+        if data and not self._ignored_tags:
             self.parts.append(data)
 
 
