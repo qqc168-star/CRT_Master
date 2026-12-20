@@ -1285,7 +1285,9 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
             if parent is not None:
                 parent_rows = [r for r in manifest if r.get("asset") == asset and r.get("accession") == accession
                     and r.get("primary") == parent.get("primary") and r.get("parent_document") is None] if isinstance(parent, dict) else []
-                permitted = ((asset == "MSTR" and primary == "mstr-ex99_1.htm")
+                # Document identity is distinct from admission to valuation calculations.
+                permitted = bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.html?", primary, re.I))
+                legacy_semantic_admission = ((asset == "MSTR" and primary == "mstr-ex99_1.htm")
                     or (asset == "ASST" and re.fullmatch(r"(?:exhibit10[12]-[A-Za-z0-9_-]+|dp\d+_ex9901)\.htm", primary)))
                 if not permitted or len(parent_rows) != 1:
                     raise ValueError("SEC_EXHIBIT_PARENT_UNBOUND")
@@ -1304,6 +1306,18 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                     raise ValueError("SEC_EXHIBIT_PARENT_PROOF_INVALID")
                 parent_evidence = dict(source_url=parent_url, raw_sha256=parent_hash, retrieval_time=parent_time)
                 retrieved = max(retrieved, parent_time)
+                if not legacy_semantic_admission:
+                    outputs[asset]["source_binding"]["observations"].append(dict(
+                        claim="GOVERNANCE_DOCUMENT_IDENTITY_VERIFIED",
+                        observation_id=accession + ":" + primary,
+                        source_ref=expected + "#sha256=" + digest,
+                        raw_sha256=digest, disclosure_time=disclosed,
+                        retrieval_time=retrieved, parent_document=parent_evidence,
+                        active_for_calculation=False,
+                        evidence_qualification="RESEARCH_ONLY",
+                        reason="GOVERNANCE_SEMANTIC_REVIEW_REQUIRED"))
+                    block(asset, claim + ":" + primary, "GOVERNANCE_SEMANTIC_REVIEW_REQUIRED")
+                    continue
             identity = (asset, accession, primary if parent is not None else "PRIMARY")
             if identity in seen:
                 raise ValueError("DUPLICATE_ACCESSION_REQUIRES_REVIEW")
