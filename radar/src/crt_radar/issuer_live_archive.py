@@ -14,6 +14,7 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
     folder = root / "sec-disclosures"
     folder.mkdir(parents=True, exist_ok=False)
     manifest, failures = [], []
+    coverage = {}
     def retain(name, raw):
         (folder / name).write_bytes(raw)
         return hashlib.sha256(raw).hexdigest()
@@ -28,6 +29,9 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
         except Exception as exc:
             failures.append(dict(asset=asset, stage="index", reason=type(exc).__name__))
             continue
+        eligible = sum(form in spec["forms"] for form in recent["form"])
+        coverage[asset] = {"eligible_recent_index": eligible, "limit": limit,
+                           "truncated": eligible > limit, "attempted": 0}
         count = 0
         for i, form in enumerate(recent["form"]):
             if form not in spec["forms"]:
@@ -35,6 +39,7 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
             if count >= limit:
                 break
             count += 1
+            coverage[asset]["attempted"] = count
             accession = recent["accessionNumber"][i]
             primary = recent["primaryDocument"][i]
             accepted = recent["acceptanceDateTime"][i]
@@ -120,6 +125,8 @@ def capture(root: Path, *, user_agent: str, limit: int = 12):
     (root/"shares-capture-index.json").write_text(json.dumps(shares), encoding="utf-8")
     capture_mnav_quotes(root)
     result = dict(state="CAPTURE_ATTEMPTED", documents=len(manifest), failures=failures,
-                  scope="BOUNDED_RECENT_FILINGS_NOT_COMPLETE_COVERAGE", action_output="NONE")
+                  scope="BOUNDED_RECENT_FILINGS_NOT_COMPLETE_COVERAGE", action_output="NONE",
+                  coverage=coverage, event_window_state="NOT_VERIFIED",
+                  event_window_reason="NO_LAST_SUCCESS_WATERMARK")
     (root/"capture-index.json").write_text(json.dumps(result), encoding="utf-8")
     return result
