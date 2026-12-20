@@ -53,9 +53,21 @@ jobs:
           issuer_capture = capture(issuer_archive, user_agent="CRT_Master/3.2 contact: qqc168@gmail.com")
           # Public only. No broker/profile, private holdings, notification,
           # trade, alternate endpoint or second source collection.
+          from crt_radar.issuer_announcement_runner import (
+              load_registry, default_registry_path as issuer_registry_path,
+              run_issuer_announcement_cycle, IssuerAnnouncementError)
+          ledger = root/"issuer-events.jsonl"
+          try:
+              backfill = run_issuer_announcement_cycle(
+                  load_registry(issuer_registry_path()), state_path=root/"issuer-state.json",
+                  ledger_path=ledger, historical_backfill_limit=6)
+          except (OSError, ValueError, IssuerAnnouncementError) as exc:
+              backfill = {"state":"BLOCKED", "reason":str(exc)}
+          (root/"issuer-backfill.json").write_text(json.dumps(backfill, ensure_ascii=False), encoding="utf-8")
           pack = run_daily_evidence(registry, observation_db=root/"isolated.db",
                                     source_gate_capture=receipt, btc_etf_archive=etf_archive,
-                                    issuer_ct_archive=issuer_archive)
+                                    issuer_ct_archive=issuer_archive, issuer_event_ledger=ledger)
+          assert "issuer_policy_history_research" in pack
           def save(name, value):
               with (root/name).open("x", encoding="utf-8") as f:
                   json.dump(value, f, ensure_ascii=False, allow_nan=False)
@@ -116,6 +128,8 @@ jobs:
             radar/diagnostic/kraken/*.json
             radar/diagnostic/etf-original.json
             radar/diagnostic/issuer/
+            radar/diagnostic/issuer-events.jsonl
+            radar/diagnostic/issuer-backfill.json
           if-no-files-found: error
           retention-days: 3
   official-rates-recovery:
