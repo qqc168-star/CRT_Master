@@ -352,7 +352,97 @@ def _burden_snapshot(raw: Any, out: dict, claim: str, issuer: str, as_of: int) -
         _block(out, claim + ".liquidity", "CASH_COMPONENT_CONFLICT")
     row["carry_coverage_years"] = _calc(out, claim + ".carry_coverage_years",
         [row["usable_liquidity_usd"], row["annual_carry_usd"]], lambda a, b: a / b)
+    # Optional research projection from an independently normalized, complete
+    # snapshot. Never substitute preferred stated amount for liquidation claims,
+    # usable cash for total assets, or omit other liabilities. Legacy callers
+    # remain unchanged; source admission and live binding are separate work.
+    if "health_balance_snapshot" in raw:
+        snapshot = raw["health_balance_snapshot"]
+        health = _section()
+        health.update(evidence_authority="RESEARCH_ONLY", asset_coverage_ratio=None,
+                      annual_carry_to_assets_fraction=None)
+        proof = _metadata(snapshot, health, "health_balance_snapshot", issuer, as_of, "AUDIT_REPLAY")
+        if (proof is not None and proof["effective_time"] == row["effective_time"]
+                and row["retrieval_time"] <= as_of
+                and snapshot.get("burden_source_ref") == row["source_ref"]
+                and snapshot.get("coverage_state") == "COMPLETE"
+                and snapshot.get("basis_ref") == row["basis_ref"]
+                and _text(snapshot.get("balance_scope_ref"))
+                and snapshot.get("other_liabilities_exclude_senior_claims") is True
+                and snapshot.get("asset_basis") == "COMPLETE_MARKED_ASSETS_USD"
+                and snapshot.get("claims_basis") == "LEGAL_LIQUIDATION_AND_DEBT_PRINCIPAL"):
+            assets = _numeric(snapshot, "total_assets_usd", health, "health_balance_snapshot")
+            other = _numeric(snapshot, "other_liabilities_usd", health, "health_balance_snapshot")
+            claims = _calc(health, "total_claims_usd", [row["senior_claims_usd"], other], lambda a,b: a+b)
+            health.update(snapshot=deepcopy(snapshot), total_claims_usd=claims,
+                          total_assets_usd=assets)
+            if assets is not None and assets > 0:
+                health["asset_coverage_ratio"] = _calc(health, "asset_coverage_ratio", [assets, claims], lambda a,b: a/b)
+                health["annual_carry_to_assets_fraction"] = _calc(health, "annual_carry_to_assets_fraction",
+                    [row["annual_carry_usd"], assets], lambda a,b: a/b)
+            else:
+                _block(health, "total_assets_usd", "POSITIVE_ASSET_BASE_REQUIRED")
+        else:
+            _block(health, "health_balance_snapshot", "HEALTH_BALANCE_SCOPE_OR_TIME_UNVERIFIED")
+        row["health_balance_research"] = _finish(health, any(health[k] is not None for k in
+            ("asset_coverage_ratio", "annual_carry_to_assets_fraction")))
     return row
+
+
+def _residual_value_research(previous, current, issuer, as_of):
+    result = _section()
+    result.update(evidence_authority="RESEARCH_ONLY", previous=None, current=None,
+                  change_usd_per_share=None, change_fraction=None,
+                  incremental_cost_adjusted_change_usd_per_share=None)
+    def level(row, label):
+        health = (row or {}).get("health_balance_research", {})
+        snap = health.get("snapshot", {})
+        if health.get("total_assets_usd") is None or health.get("total_claims_usd") is None:
+            _block(result, label, "COMPLETE_BALANCE_UNAVAILABLE")
+            return None
+        share = snap.get("economic_share_evidence")
+        proof = _metadata(share, result, label+".shares", issuer, as_of, "AUDIT_REPLAY")
+        if (proof is None or proof["effective_time"] != row["effective_time"]
+                or share.get("balance_source_ref") != snap.get("source_ref")
+                or share.get("coverage_state") != "COMPLETE"
+                or share.get("claim_share_basis") != "CLAIMS_RETAINED_CONVERSIONS_EXCLUDED"
+                or not _text(share.get("basis_ref"))):
+            _block(result, label, "ECONOMIC_SHARE_BASIS_UNVERIFIED")
+            return None
+        count = _numeric(share, "shares", result, label)
+        residual = health["total_assets_usd"] - health["total_claims_usd"]
+        value = _calc(result, label+".residual_per_share", [residual, count], lambda a,b:a/b)
+        if value is None:
+            return None
+        return dict(value_usd_per_share=value, shares=count, residual_usd=residual,
+                    effective_time=row["effective_time"], share_basis_ref=share["basis_ref"],
+                    balance_scope_ref=snap["balance_scope_ref"], source_ref=proof["source_ref"])
+    a, b = level(previous, "previous"), level(current, "current")
+    result.update(previous=a, current=b)
+    if not (_comparable(previous, current) and a and b
+            and a["share_basis_ref"] == b["share_basis_ref"]
+            and a["balance_scope_ref"] == b["balance_scope_ref"]):
+        _block(result, "comparison", "RESIDUAL_STATES_NOT_COMPARABLE")
+        return _finish(result, b is not None)
+    delta = b["value_usd_per_share"] - a["value_usd_per_share"]
+    result["change_usd_per_share"] = delta
+    if a["value_usd_per_share"] > 0:
+        result["change_fraction"] = delta / a["value_usd_per_share"]
+    cost = current["health_balance_research"]["snapshot"].get("period_cost_evidence")
+    proof = _metadata(cost, result, "period_cost", issuer, as_of, "AUDIT_REPLAY")
+    if (proof is not None and proof["effective_time"] == b["effective_time"]
+            and cost.get("period_start_ms") == a["effective_time"]
+            and cost.get("period_end_ms") == b["effective_time"]
+            and cost.get("coverage_state") == "COMPLETE"
+            and cost.get("cost_basis") == "INCREMENTAL_COST_NOT_IN_CLOSING_BALANCE"
+            and cost.get("closing_balance_source_ref") == current["health_balance_research"]["snapshot"]["source_ref"]):
+        extra = _numeric(cost, "incremental_cost_usd", result, "period_cost")
+        if extra is not None:
+            result["incremental_cost_adjusted_change_usd_per_share"] = delta-extra/b["shares"]
+            result["period_cost_evidence"] = deepcopy(cost)
+    else:
+        _block(result, "period_cost", "COMPLETE_NONOVERLAPPING_PERIOD_COST_UNVERIFIED")
+    return _finish(result, True)
 
 
 def _burden(current: Any, previous: Any, maturities: Any, issuer: str, as_of: int, coverage: Any) -> dict:
@@ -370,6 +460,11 @@ def _burden(current: Any, previous: Any, maturities: Any, issuer: str, as_of: in
             out[metric + "_direction"] = _direction(delta, lower=lower)
         else:
             _block(out, metric + "_change", "BURDEN_STATES_NOT_COMPARABLE")
+    # Research-only accounting bridge. Economic shares must exclude assumed
+    # conversions whose claims remain deducted. A period cost is not an
+    # annualized run rate, and costs already reflected in closing assets must
+    # not be deducted twice.
+    out["residual_value_research"] = _residual_value_research(out["previous"], out["current"], issuer, as_of)
     out["maturities"] = []
     records = _collection(maturities, out, "maturities", issuer, as_of, coverage)
     ids = Counter(r.get("maturity_id") for r in records if isinstance(r, dict) and _text(r.get("maturity_id")))
