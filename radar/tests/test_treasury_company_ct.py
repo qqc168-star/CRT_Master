@@ -107,6 +107,33 @@ def kwargs():
 
 
 class TreasuryCompanyCtTests(unittest.TestCase):
+    def test_residual_research_cost_and_share_basis(self):
+        def row(at, assets, count):
+            raw = burden(at)
+            snap = evidence(at, burden_source_ref=raw["source_ref"], coverage_state="COMPLETE",
+                basis_ref=raw["basis_ref"], balance_scope_ref="synthetic", other_liabilities_exclude_senior_claims=True,
+                asset_basis="COMPLETE_MARKED_ASSETS_USD", claims_basis="LEGAL_LIQUIDATION_AND_DEBT_PRINCIPAL",
+                total_assets_usd=assets, other_liabilities_usd=200)
+            snap["economic_share_evidence"] = evidence(at, balance_source_ref=snap["source_ref"],
+                coverage_state="COMPLETE", claim_share_basis="CLAIMS_RETAINED_CONVERSIONS_EXCLUDED",
+                basis_ref="economic-shares", shares=count)
+            raw["health_balance_snapshot"] = snap
+            return raw
+        old, new = row(T1, 2400, 100), row(T2, 3000, 120)
+        snap = new["health_balance_snapshot"]
+        snap["period_cost_evidence"] = evidence(T2, period_start_ms=T1, period_end_ms=T2,
+            coverage_state="COMPLETE", cost_basis="INCREMENTAL_COST_NOT_IN_CLOSING_BALANCE",
+            closing_balance_source_ref=snap["source_ref"], incremental_cost_usd=120)
+        def calc():
+            return build_treasury_company_ct(issuer_id=ISSUER, as_of_ms=T2,
+                burden_previous=old, burden_current=new)["organs"]["capital_burden_resilience"]["residual_value_research"]
+        self.assertEqual(calc()["change_usd_per_share"], 3)
+        self.assertEqual(calc()["incremental_cost_adjusted_change_usd_per_share"], 2)
+        snap["period_cost_evidence"]["cost_basis"] = "ALREADY_IN_BALANCE"
+        self.assertIsNone(calc()["incremental_cost_adjusted_change_usd_per_share"])
+        snap["economic_share_evidence"]["claim_share_basis"] = "ALL_ASSUMED_CONVERSIONS"
+        self.assertIsNone(calc()["change_usd_per_share"])
+
     def test_optional_health_balance_research(self):
         for issuer in (ISSUER, "CIK-0001920406"):
             with self.subTest(issuer=issuer):
