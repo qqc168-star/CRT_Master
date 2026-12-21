@@ -107,6 +107,35 @@ def kwargs():
 
 
 class TreasuryCompanyCtTests(unittest.TestCase):
+    def test_optional_health_balance_research(self):
+        for issuer in (ISSUER, "CIK-0001920406"):
+            with self.subTest(issuer=issuer):
+                cash = burden(issuer_id=issuer)
+                snapshot = evidence(issuer_id=issuer, burden_source_ref=cash["source_ref"],
+                    coverage_state="COMPLETE", basis_ref=cash["basis_ref"], balance_scope_ref="synthetic-complete",
+                    other_liabilities_exclude_senior_claims=True, asset_basis="COMPLETE_MARKED_ASSETS_USD",
+                    claims_basis="LEGAL_LIQUIDATION_AND_DEBT_PRINCIPAL", total_assets_usd=2400,
+                    other_liabilities_usd=200)
+                cash["health_balance_snapshot"] = snapshot
+                def calculate():
+                    return build_treasury_company_ct(issuer_id=issuer, as_of_ms=T2,
+                        burden_current=cash)["organs"]["capital_burden_resilience"]["current"]["health_balance_research"]
+                result = calculate()
+                self.assertEqual(result["state"], "AVAILABLE")
+                self.assertEqual(result["evidence_authority"], "RESEARCH_ONLY")
+                self.assertEqual(result["asset_coverage_ratio"], 2)
+                self.assertAlmostEqual(result["annual_carry_to_assets_fraction"], 100/2400)
+                for change in ({"effective_time": T1}, {"coverage_state": "PARTIAL"},
+                               {"other_liabilities_exclude_senior_claims": False},
+                               {"claims_basis": "STATED_AMOUNT"}, {"total_assets_usd": 0},
+                               {"burden_source_ref": "other"}, {"retrieval_time": T2+1}):
+                    cash["health_balance_snapshot"] = {**snapshot, **change}
+                    self.assertIsNone(calculate()["asset_coverage_ratio"])
+                    self.assertIsNone(calculate()["annual_carry_to_assets_fraction"])
+                cash["health_balance_snapshot"] = {**snapshot, "other_liabilities_usd": None}
+                self.assertIsNone(calculate()["asset_coverage_ratio"])
+                self.assertAlmostEqual(calculate()["annual_carry_to_assets_fraction"], 100/2400)
+
     def test_arbitrary_principal_flags_do_not_prove_source_rights(self):
         cash = burden(usd_cash_usable_for_carry=True, cash_usability_basis_ref="carry",
             liquidity_usable_for_principal=True, principal_usability_basis_ref="arbitrary-string",
