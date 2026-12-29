@@ -21,7 +21,8 @@ FULL_REQUEST_VERSION = "CRT_CAPITAL_FULL_DECISION_OFFLINE_V0.1"
 EVIDENCE_REFERENCE_CONTRACT_VERSION = "CRT_CAPITAL_EVIDENCE_REFERENCES_V0.1"
 DECISION_SEMANTICS_CONTRACT_VERSION = "CRT_CAPITAL_DECISION_SEMANTICS_V0.1"
 TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.1"
-TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.2"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.2"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.3"
 LOCKS = {"production": "NOT_APPROVED", "external_action_authority": "NONE",
          "capital_decision_authority": "USER_ONLY", "machine_execution": "FORBIDDEN"}
 ACTIONS = ("BUY", "SELL", "HOLD", "WAIT", "ROTATE")
@@ -745,6 +746,19 @@ TWO_LAYER_CAPITAL_ACTION_GUIDANCE = (
 )
 
 
+TWO_LAYER_CONCENTRATION_GUIDANCE = (
+    "\nConcentration is exposure size, not evidence of issuer deterioration. Except for approved "
+    "allocation/risk limits and necessary cash constraints, never use concentration alone to reject "
+    "an addition, reduce exposure or prefer rotation. Consume actual issuer health, funding and governance "
+    "evidence; identify the specific risk, transmission to the security, supported portfolio loss scenario "
+    "and compare alternative safety benefits against income and net BTC opportunity costs. If not quantifiable, "
+    "state conditional break-even or missing inputs, not invented probabilities. Low concentration does not "
+    "excuse payment distress; different tickers do not establish diversification. Healthy issuer does not "
+    "justify any price or size. Compare marginal capital economics without presuming either concentration "
+    "or diversification is superior. Preserve all approved limits and evidence requirements. "
+)
+
+
 def request_instructions(source, semantic_catalog=None, *, two_layer=False,
                          two_layer_version=TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
     instructions = REFERENCE_INSTRUCTIONS if semantic_catalog is None else INSTRUCTIONS + (
@@ -752,10 +766,13 @@ def request_instructions(source, semantic_catalog=None, *, two_layer=False,
             semantic_catalog, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     if two_layer:
         require(two_layer_version in (TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1,
+                                      TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION), "CAPITAL_ENVELOPE_MISMATCH")
         instructions += TWO_LAYER_INSTRUCTIONS
-        if two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+        if two_layer_version != TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1:
             instructions += TWO_LAYER_CAPITAL_ACTION_GUIDANCE
+        if two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+            instructions += TWO_LAYER_CONCENTRATION_GUIDANCE
     return instructions + "\nAllowed supporting_evidence reference catalog (code: meanings):\n" + json.dumps(
         evidence_reference_catalog(source), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
