@@ -20,7 +20,8 @@ REQUEST_VERSION = "CRT_CAPITAL_RECOMMENDATION_REQUEST_V0.1"
 FULL_REQUEST_VERSION = "CRT_CAPITAL_FULL_DECISION_OFFLINE_V0.1"
 EVIDENCE_REFERENCE_CONTRACT_VERSION = "CRT_CAPITAL_EVIDENCE_REFERENCES_V0.1"
 DECISION_SEMANTICS_CONTRACT_VERSION = "CRT_CAPITAL_DECISION_SEMANTICS_V0.1"
-TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.1"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.1"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.2"
 LOCKS = {"production": "NOT_APPROVED", "external_action_authority": "NONE",
          "capital_decision_authority": "USER_ONLY", "machine_execution": "FORBIDDEN"}
 ACTIONS = ("BUY", "SELL", "HOLD", "WAIT", "ROTATE")
@@ -724,12 +725,37 @@ TWO_LAYER_INSTRUCTIONS = (
 )
 
 
-def request_instructions(source, semantic_catalog=None, *, two_layer=False):
+# Keep V0.1 bytes for historical envelope replay. V0.2 changes analysis guidance only.
+TWO_LAYER_CAPITAL_ACTION_GUIDANCE = (
+    "\nCapital action convergence: distinguish value/deep-value opportunity from recovery confirmation; "
+    "absence of confirmed recovery alone is not evidence against every value-entry opportunity. "
+    "Separate market attractiveness, asset economics and user-deployable capital. No override of formal "
+    "rails, qualified evidence, risk limits or authority. Compare early-entry loss versus waiting/opportunity "
+    "cost and same-capital net BTC outcomes with explicit assumptions. For issuer funding, separate actual "
+    "issuance, instrument restrictions, economic cost, settled usable proceeds and dated payment needs; "
+    "zero issuance or one unavailable instrument does not establish a financing failure. Compare observed "
+    "governance and adverse cases; total funding closure is a tail scenario, not an assumed base case. "
+    "For each requested scope state the actual action and in existing next_trigger/invalidation identify "
+    "which observable condition would change it to BUY, SELL or ROTATE, maintain or change exposure. "
+    "For existing HOLD and addition WAIT, identify the specific constraint and what removes it, not "
+    "generic further research. If a precise level or size lacks qualified evidence, give a supported "
+    "conditional formula, bound or event plus the exact missing input; do not invent numeric gates. "
+    "Respect approved income roles and actual payment obligations; compare net realized BTC and risk "
+    "of giving back gains when nearing the acquisition milestone. No new fields, scores or trade authority. "
+)
+
+
+def request_instructions(source, semantic_catalog=None, *, two_layer=False,
+                         two_layer_version=TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
     instructions = REFERENCE_INSTRUCTIONS if semantic_catalog is None else INSTRUCTIONS + (
         "\nBound factual claim catalog (JSON pointers into this supplied projection):\n" + json.dumps(
             semantic_catalog, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     if two_layer:
+        require(two_layer_version in (TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1,
+                                      TWO_LAYER_ANALYSIS_CONTRACT_VERSION), "CAPITAL_ENVELOPE_MISMATCH")
         instructions += TWO_LAYER_INSTRUCTIONS
+        if two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+            instructions += TWO_LAYER_CAPITAL_ACTION_GUIDANCE
     return instructions + "\nAllowed supporting_evidence reference catalog (code: meanings):\n" + json.dumps(
         evidence_reference_catalog(source), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -1029,7 +1055,8 @@ def build_envelope(payload, source, *, at_ms, full_decision=False):
 
 
 def _build_envelope(payload, source, *, at_ms, full_decision=False, legacy_references=False,
-                    legacy_semantics=False, legacy_two_layer=False):
+                    legacy_semantics=False, legacy_two_layer=False,
+                    two_layer_version=TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
     from .openai_responses_adapter_contract import (SMOKE_MODEL, MAX_INPUT_UTF8_BYTES,
         MAX_OUTPUT_TOKENS, API_KEY_ENV_VAR, RESPONSES_PATH)
     projection = build_projection(payload, source, at_ms=at_ms)
@@ -1044,7 +1071,8 @@ def _build_envelope(payload, source, *, at_ms, full_decision=False, legacy_refer
         "capital_source": _canonical_source(source), "request_at_ms": at_ms,
         "transport": {"method": "POST", "path": RESPONSES_PATH, "auth_env_var": API_KEY_ENV_VAR, "secret_value_included": False},
         "request_body": {"model": SMOKE_MODEL,
-            "instructions": LEGACY_INSTRUCTIONS if legacy_references else request_instructions(source, semantic_catalog, two_layer=two_layer), "input": serialized,
+            "instructions": LEGACY_INSTRUCTIONS if legacy_references else request_instructions(source, semantic_catalog, two_layer=two_layer,
+                two_layer_version=two_layer_version), "input": serialized,
             "store": False, "background": False, "max_output_tokens": MAX_OUTPUT_TOKENS,
             "text": {"format": response_format() if legacy_references else response_format(source, semantic_catalog)}},
         "tools_allowed": False, "network_performed": False,
@@ -1062,7 +1090,7 @@ def _build_envelope(payload, source, *, at_ms, full_decision=False, legacy_refer
     if semantic_catalog is not None:
         result["decision_semantics_contract"] = DECISION_SEMANTICS_CONTRACT_VERSION
     if two_layer:
-        result["two_layer_analysis_contract"] = TWO_LAYER_ANALYSIS_CONTRACT_VERSION
+        result["two_layer_analysis_contract"] = two_layer_version
     result["request_hash"] = digest(result)
     return result
 
@@ -1074,7 +1102,8 @@ def validate_envelope(envelope):
         full_decision=envelope.get("contract_version") == FULL_REQUEST_VERSION,
         legacy_references="evidence_reference_contract" not in envelope,
         legacy_semantics="decision_semantics_contract" not in envelope,
-        legacy_two_layer="two_layer_analysis_contract" not in envelope)
+        legacy_two_layer="two_layer_analysis_contract" not in envelope,
+        two_layer_version=envelope.get("two_layer_analysis_contract", TWO_LAYER_ANALYSIS_CONTRACT_VERSION))
     require(envelope == expected, "CAPITAL_ENVELOPE_MISMATCH")
     return envelope
 
