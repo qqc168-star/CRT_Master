@@ -420,11 +420,13 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
             if target <= 0 or basis is None:
                 raise ValueError("INCOME_GOAL_INVALID")
             remittance = goal.get("first_remittance_date_ms")
-            if type(remittance) is not int or remittance < at_ms:
+            if type(remittance) is not int or remittance <= 0:
                 remittance = None
             goal_result.update(target_usd=float(target), basis=goal["basis"], source=_public_proof(goal), first_remittance_date_ms=remittance)
             goal_result["reason"] = "INCOME_COMPONENTS_OR_NET_QUALIFICATION_INCOMPLETE"
-            goal_result["first_remittance_state"] = "CONFIRMED" if remittance is not None else "UNCONFIRMED"
+            goal_result["first_remittance_state"] = (
+                "UNCONFIRMED" if remittance is None else
+                "PAST_DATE_PAYMENT_UNVERIFIED" if remittance < at_ms else "CONFIRMED")
             # Optional user-confirmed policy travels in the same period-bound
             # proof. Never infer a horizon from the asset, or convert it to
             # a lock on protective sales. Older inputs retain their shape.
@@ -434,6 +436,16 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                 goal_result["strategic_holding_min_months"] = months if valid_months else None
                 goal_result["strategic_holding_horizon_state"] = (
                     "USER_CONFIRMED" if valid_months else "BLOCKED_INVALID_HORIZON")
+            # Explicit brokerage cash still required for unpaid obligations;
+            # this is not the income target, a forecast, or an actual payment receipt.
+            if "payment_cash_reserve_usd" in goal:
+                try:
+                    reserve = _amount(goal["payment_cash_reserve_usd"])
+                    goal_result["payment_cash_reserve_usd"] = float(reserve)
+                    goal_result["payment_cash_reserve_state"] = "USER_CONFIRMED"
+                except (ValueError, OverflowError):
+                    goal_result["payment_cash_reserve_usd"] = None
+                    goal_result["payment_cash_reserve_state"] = "BLOCKED_INVALID_RESERVE"
             values = [totals[c][basis] for c in totals]
             if all(v is not None for v in values):
                 cash = sum((_amount(v) for v in values), Decimal(0))
