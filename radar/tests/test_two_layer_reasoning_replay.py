@@ -90,6 +90,30 @@ class TwoLayerReasoningReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'CAPITAL_ENVELOPE_MISMATCH'):
                 c.validate_envelope(changed)
 
+    def test_capital_action_guidance_preserves_v01_replay_and_schema(self):
+        old = c._build_envelope(self.payload, self.source, at_ms=NOW, full_decision=True,
+            two_layer_version=c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1)
+        self.assertEqual(c.validate_envelope(old), old)
+        self.assertEqual(c.validate_envelope(self.envelope), self.envelope)
+        self.assertEqual(old['request_body']['text'], self.envelope['request_body']['text'])
+        self.assertEqual(old['request_body']['input'], self.envelope['request_body']['input'])
+        self.assertNotEqual(old['request_hash'], self.envelope['request_hash'])
+        prior = old['request_body']['instructions']
+        current = self.envelope['request_body']['instructions']
+        self.assertEqual(current.replace(c.TWO_LAYER_CAPITAL_ACTION_GUIDANCE, '', 1), prior)
+        self.assertNotIn('Capital action convergence', prior)
+        for marker in ('value/deep-value opportunity from recovery confirmation',
+                       'zero issuance or one unavailable instrument',
+                       'which observable condition would change it to BUY, SELL or ROTATE',
+                       'supported conditional formula, bound or event',
+                       'No new fields, scores or trade authority'):
+            self.assertIn(marker, current)
+        changed = deepcopy(old)
+        changed['two_layer_analysis_contract'] = c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION
+        changed['request_hash'] = c.digest({k: v for k, v in changed.items() if k != 'request_hash'})
+        with self.assertRaisesRegex(ValueError, 'CAPITAL_ENVELOPE_MISMATCH'):
+            c.validate_envelope(changed)
+
     def test_four_asset_nontrade_replay_preserves_conflicts_and_unproven_reasoning(self):
         response = self.response()
         original = deepcopy(response)
