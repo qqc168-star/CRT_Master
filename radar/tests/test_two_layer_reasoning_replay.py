@@ -104,7 +104,16 @@ class TwoLayerReasoningReplayTests(unittest.TestCase):
             two_layer_version=c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3)
         self.assertEqual(c.validate_envelope(v03), v03)
         current = v03['request_body']['instructions']
-        self.assertEqual(current_v04.replace(c.TWO_LAYER_STRATEGIC_ROLE_GUIDANCE, '', 1), current)
+        expected_v04 = current
+        for old_text, new_text in c._STRATEGIC_ROLE_V04_REPLACEMENTS:
+            self.assertIn(old_text, current)
+            self.assertNotIn(old_text, current_v04)
+            expected_v04 = expected_v04.replace(old_text, new_text)
+        self.assertEqual(current_v04.replace(c.TWO_LAYER_STRATEGIC_ROLE_GUIDANCE, '', 1), expected_v04)
+        self.assertIn('STRC/SATA/SATS require their own yield/distribution', current_v04)
+        self.assertIn('Keep approved income roles separate from unapproved target weights', current_v04)
+        self.assertIn('Do not infer a third-carrier target, approval or current distribution', current_v04)
+        self.assertIn('MSTR/ASST formal mNAV requirement', current_v04)
         self.assertEqual(v03['request_body']['input'], self.envelope['request_body']['input'])
         self.assertEqual(v03['request_body']['text'], self.envelope['request_body']['text'])
         self.assertIn('SATS is not restricted to research-only decisions', current_v04)
