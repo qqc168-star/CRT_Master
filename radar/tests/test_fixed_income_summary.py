@@ -407,6 +407,20 @@ class FixedIncomeTests(unittest.TestCase):
             self.assertIsNone(result["payment_cash_reserve_usd"])
             self.assertEqual(result["payment_cash_reserve_state"], "BLOCKED_INVALID_RESERVE")
 
+    def test_invalid_new_policy_does_not_restore_legacy_reserve_path(self):
+        from crt_radar.capital_decision_closure import income_payment_reserve_blocker
+        goal = self.inputs["income_goal"]
+        goal.update(strategic_holding_min_months=96, payment_cash_reserve_usd=50)
+        seal(goal)
+        goal["valid_until_ms"] = NOW
+        seal(goal)
+        result = self.build()["income_goal"]
+        self.assertIsNone(result["target_usd"])
+        self.assertIsNone(result["payment_cash_reserve_usd"])
+        self.assertEqual(result["payment_cash_reserve_state"], "UNCONFIRMED_OR_INVALID_POLICY_PROOF")
+        self.assertEqual(income_payment_reserve_blocker(result, None),
+                         "PAYMENT_CASH_RESERVE_UNCONFIRMED")
+
     def test_confirmed_gross_goal_without_tax_and_unconfirmed_remittance(self):
         self.inputs.pop("tax")
         self.inputs["income_goal"]["basis"] = "GROSS"
