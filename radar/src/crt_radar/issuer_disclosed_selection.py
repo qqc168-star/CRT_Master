@@ -54,12 +54,16 @@ def _facts(asset, parsed, decision_ms):
                             if r.get("basis_ref", "").startswith("ASST_AFDS_EXCLUDES_TRADITIONAL_WARRANTS:"))
     for row in observations:
         claim = row.get("claim")
-        if asset == "ASST" and claim in (
+        if (asset == "ASST" and claim in (
                 "REPORTED_AFDS_PAIR_RESEARCH_ONLY",
-                "REPORTED_SETTLED_BTC_NOT_SYNCHRONIZED_ADSO"):
+                "REPORTED_SETTLED_BTC_NOT_SYNCHRONIZED_ADSO")) or (
+                asset == "MSTR" and claim == "REPORTED_MSTR_BTC_HOLDINGS_ONLY"):
             proof = row.get("source_evidence", {})
             native = _native_date(proof.get("effective_date"))
-            for field in FIELDS:
+            # An independent SEC BTC fact cannot supply a share count or
+            # silently upgrade its source scope, even if a caller adds one.
+            fields = ("btc_holdings",) if asset == "MSTR" else FIELDS
+            for field in fields:
                 value = row.get(field)
                 if not _valid_positive(value):
                     continue

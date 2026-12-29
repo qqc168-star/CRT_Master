@@ -79,3 +79,82 @@ class ArchiveSelectionTests(unittest.TestCase):
             self.assertEqual(r["formal_mnav_state"],"BLOCKED")
             self.assertEqual(r["issuers"]["ASST"]["selected_facts"]["btc_holdings"]["value"],20)
             self.assertEqual(r["issuers"]["ASST"]["state"],"BLOCKED")
+
+
+class MstrIndependentSecBtcTests(unittest.TestCase):
+    """Synthetic original-layout archive regression, not live SEC proof."""
+
+    def setUp(self):
+        from datetime import datetime
+        from crt_radar.issuer_ratio_market_health_source import ASSETS, _document_url
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.folder = self.root / "sec-disclosures"
+        self.folder.mkdir()
+        self.cutoff = int(datetime.fromisoformat("2026-12-29T00:00:00+00:00").timestamp() * 1000)
+        self.raw = b"""<html><body>0001050446
+        <table>
+        <tr><td colspan="3">During Period December 21, 2026 to December 27, 2026</td>
+        <td colspan="3">As of December 27, 2026</td></tr>
+        <tr><td>BTC Purchased / Sold (1)</td><td>Aggregate Purchase / (Sale) Price</td>
+        <td>Average Purchase / (Sale) Price</td><td>Aggregate BTC Holdings</td>
+        <td>Aggregate Purchase Price</td><td>Average Purchase Price</td></tr>
+        <tr><td>-</td><td>-</td><td>-</td><td>855,000</td><td>64.42</td><td>75,340</td></tr>
+        </table>No bitcoin purchases or sales were made this week.</body></html>"""
+        accession = "0001193125-26-509243"
+        self.file = self.folder / f"MSTR-{accession}.html"
+        self.item = dict(asset="MSTR", accession=accession, primary="mstr-20261228.htm",
+                         accepted="2026-12-28T13:00:00Z", retrieved_at_ms=self.cutoff-1000,
+                         raw_sha256=hashlib.sha256(self.raw).hexdigest(),
+                         source_url=_document_url(ASSETS["MSTR"]["cik"], accession, "mstr-20261228.htm"))
+        self.file.write_bytes(self.raw)
+        self.write_manifest()
+
+    def write_manifest(self):
+        (self.folder / "manifest.json").write_text(json.dumps([self.item]))
+
+    def selection(self):
+        return build_disclosed_archive_selection(
+            self.root, valuation_ms=self.cutoff, decision_ms=self.cutoff)
+
+    def test_no_purchase_week_preserves_btc_but_not_shares_or_mnav(self):
+        from crt_radar.diluted_equity_mnav import archive_references
+        from crt_radar.observation_store import ObservationStore
+        r = self.selection()
+        row = r["issuers"]["MSTR"]
+        self.assertEqual(row["state"], "BLOCKED")
+        self.assertEqual(r["formal_mnav_state"], "BLOCKED")
+        self.assertEqual(set(row["selected_facts"]), {"btc_holdings"})
+        btc = row["selected_facts"]["btc_holdings"]
+        self.assertEqual(btc["value"], 855000)
+        self.assertEqual(btc["effective_date"], "2026-12-27")
+        self.assertIsNone(btc["effective_time"])
+        self.assertEqual(btc["raw_sha256"], self.item["raw_sha256"])
+        self.assertEqual(btc["retrieval_time"], self.item["retrieved_at_ms"])
+        self.assertEqual(btc["scope_qualification"], "REPORTED_SCOPE_NOT_FORMALLY_ADMITTED")
+        with ObservationStore(self.root / "observations.sqlite3") as store:
+            receipts = {x["asset_id"]: x for x in archive_references(self.root, store, self.cutoff)}
+        mstr = receipts["MSTR"]
+        self.assertEqual(mstr["btc_holdings"], 855000)
+        self.assertEqual(mstr["state"], "BLOCKED")
+        self.assertIsNone(mstr["mnav"])
+        self.assertIn("diluted_shares:DISCLOSURE_UNAVAILABLE", mstr["reason"])
+        self.assertNotIn("btc_holdings:DISCLOSURE_UNAVAILABLE", mstr["reason"])
+        self.assertFalse(mstr["capital_eligible"])
+        self.assertFalse(mstr["percentile_eligible"])
+
+    def test_tampered_or_future_raw_does_not_supply_btc(self):
+        self.file.write_bytes(self.raw + b"tampered")
+        self.assertNotIn("btc_holdings", self.selection()["issuers"]["MSTR"]["selected_facts"])
+        self.file.write_bytes(self.raw)
+        self.item["retrieved_at_ms"] = self.cutoff + 1
+        self.write_manifest()
+        self.assertNotIn("btc_holdings", self.selection()["issuers"]["MSTR"]["selected_facts"])
+
+    def test_missing_holdings_not_inferred_from_other_columns(self):
+        raw = self.raw.replace(b"855,000", b"-")
+        self.file.write_bytes(raw)
+        self.item["raw_sha256"] = hashlib.sha256(raw).hexdigest()
+        self.write_manifest()
+        self.assertNotIn("btc_holdings", self.selection()["issuers"]["MSTR"]["selected_facts"])

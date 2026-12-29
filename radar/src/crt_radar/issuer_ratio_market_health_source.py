@@ -1526,6 +1526,30 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                     effective_date=rate.group(2), interpretation="FORWARD_SENSITIVITY_NOT_HISTORICAL_CARRY",
                     disclosure_time=disclosed, retrieval_time=retrieved))
         else:
+            # The SEC BTC snapshot is independently useful even when the
+            # Strategy ADSO pages are inaccessible. Reuse the existing dated
+            # table parser: holdings are neither purchases nor inferred shares.
+            if parent_evidence is None:
+                from .issuer_disclosure_tables import dated_table_facts
+                try:
+                    holdings = dated_table_facts(raw, "STRATEGY", disclosed_at_ms=disclosed).get("BTC_HOLDINGS")
+                    if holdings is not None:
+                        value = holdings.get("value")
+                        context = holdings.get("reported_context", {})
+                        if (type(value) not in (int, float) or not math.isfinite(value)
+                                or value <= 0 or not float(value).is_integer()):
+                            raise ValueError("MSTR_REPORTED_BTC_TABLE_VALUE_INVALID")
+                        native = context["reported_as_of_date"]
+                        at = int(datetime.fromisoformat(native).replace(tzinfo=timezone.utc).timestamp() * 1000)
+                        if not 0 < at <= disclosed:
+                            raise ValueError("MSTR_REPORTED_BTC_TABLE_DATE_INVALID")
+                        out["source_binding"]["observations"].append(dict(
+                            **meta(at, "MSTR_REPORTED_AGGREGATE_BTC_ONLY"),
+                            claim="REPORTED_MSTR_BTC_HOLDINGS_ONLY", btc_holdings=value,
+                            reported_context=context, active_for_calculation=False,
+                            formal_valuation_state="BLOCKED"))
+                except (ValueError, TypeError, KeyError, OverflowError, UnicodeError):
+                    block(asset, "btc_holdings", "MSTR_REPORTED_BTC_TABLE_UNRESOLVED")
             cash = re.search(r"As of " + DATE_RE + r", the balances of the USD Reserve and USD Cash were \$([\d.]+) (million|billion) and \$([\d.]+) (million|billion), respectively", text, re.I)
             if cash:
                 at = _date_ms(cash)
