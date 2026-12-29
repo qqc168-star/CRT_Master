@@ -42,6 +42,7 @@ class DailyCapitalSourceTests(unittest.TestCase):
         self.inputs["qualification"]["observation_hash"] = self.broker["observation_hash"]
 
     def prepare(self, **context_inputs):
+        context_inputs.setdefault("fixed_income_inputs", self._payment_policy(0))
         self.pack = run_daily_evidence(self.market.registry, observation_db=self.root / "observations.sqlite",
             fetch_overrides=self.market.overrides, liquidation_aggregate_payload=self.market.aggregate(),
             now_ms=NOW, generated_at_ms=NOW, broker_capital_observation=self.broker,
@@ -195,6 +196,29 @@ class DailyCapitalSourceTests(unittest.TestCase):
             first_remittance_date_ms=ms("2026-12-01"),
             strategic_holding_min_months=96, payment_cash_reserve_usd=reserve)
         return {"schema_version": INCOME_INPUT_SCHEMA, "period": period, "income_goal": goal}
+
+    def test_missing_current_policy_blocks_new_daily_cash_not_market_or_positions(self):
+        self.prepare(fixed_income_inputs=None)
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("CURRENT_INCOME_PAYMENT_POLICY_REQUIRED", result["blockers"])
+        self.assertEqual(result["source"]["broker_observation"], self.broker)
+        self.assertIsNone(result["source"]["user_intent"])
+        self.assertEqual(result["claim_states"]["spending_cap"]["state"], "BLOCKED")
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
+
+    def test_legacy_policy_cannot_restore_new_daily_cash(self):
+        from tests.test_fixed_income_summary import seal
+        policy = self._payment_policy(0)
+        goal = policy["income_goal"]
+        goal.pop("strategic_holding_min_months")
+        goal.pop("payment_cash_reserve_usd")
+        seal(goal)
+        self.prepare(fixed_income_inputs=policy)
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("CURRENT_INCOME_PAYMENT_POLICY_REQUIRED", result["blockers"])
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
 
     def test_uncovered_payment_reserve_blocks_cash_without_erasing_broker(self):
         self.prepare(fixed_income_inputs=self._payment_policy(90))
@@ -350,6 +374,8 @@ class DailyCapitalSourceTests(unittest.TestCase):
         outbox = self.root / "outbox"
         intent_path.write_text(json.dumps(self.intent), encoding="utf-8")
         inputs_path.write_text(json.dumps(self.inputs), encoding="utf-8")
+        policy_path = private / "income-policy.json"
+        policy_path.write_text(json.dumps(self._payment_policy(0)), encoding="utf-8")
         # This unrelated retained snapshot must not participate in a live capture.
         (private / "broker-capital-observation.json").write_text(
             json.dumps(synthetic_observation(NOW - 20_000)), encoding="utf-8")
@@ -357,6 +383,7 @@ class DailyCapitalSourceTests(unittest.TestCase):
             "--output", str(evidence), "--private-profile", str(private / "missing-profile.json"),
             "--observe-broker-capital", "--user-capital-intent", str(intent_path),
             "--capital-decision-inputs", str(inputs_path), "--capital-source-output", str(source_output),
+            "--fixed-income-inputs", str(policy_path),
             "--source-main-sha", MAIN, "--handoff-output", str(self.root / "handoff.json"),
             "--handoff-ledger", str(self.root / "cli-handoff.jsonl"), "--bridge-outbox-dir", str(outbox)]
         clock = [NOW]
