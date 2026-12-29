@@ -359,8 +359,10 @@ class TransportClosureTests(unittest.TestCase):
                       "source_evidence_pack_hash", "handoff_hash", "semantic_wake_key"):
             c._privacy({field: value})
         c._privacy({"event": {"event_id": value}})
+        c._privacy({"policy_anchor": {"policy_value_hash": value}})
         for obj in (
-            {"source_ref": value}, {"event_id": value},
+            {"source_ref": value}, {"event_id": value}, {"policy_value_hash": value},
+            {"policy_anchor": {"policy_value_hash": value + "g"}},
             {"context_hash": value + "g"}, {"context_hash": "prefix " + value},
             {"context_hash": "0x" + "a" * 40},
             {"context_hash": "U1234567"},

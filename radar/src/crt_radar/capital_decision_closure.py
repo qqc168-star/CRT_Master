@@ -422,7 +422,8 @@ def _privacy(value, *, path=()):
         match = SENSITIVE.search(value)
         if match is not None:
             field = path[-1] if path else None
-            public_digest = (field in _PUBLIC_SHA256_FIELDS or path == ("event", "event_id"))
+            public_digest = (field in _PUBLIC_SHA256_FIELDS or path == ("event", "event_id")
+                             or path[-2:] == ("policy_anchor", "policy_value_hash"))
             # Narrow exception: only the exact lower-case SHA-256 form and
             # only the bc1 collision, never an embedded secret or free text.
             require(public_digest and value.startswith("bc1")
