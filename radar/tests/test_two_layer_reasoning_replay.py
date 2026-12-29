@@ -99,7 +99,17 @@ class TwoLayerReasoningReplayTests(unittest.TestCase):
         self.assertEqual(old['request_body']['input'], self.envelope['request_body']['input'])
         self.assertNotEqual(old['request_hash'], self.envelope['request_hash'])
         prior = old['request_body']['instructions']
-        current = self.envelope['request_body']['instructions']
+        current_v04 = self.envelope['request_body']['instructions']
+        v03 = c._build_envelope(self.payload, self.source, at_ms=NOW, full_decision=True,
+            two_layer_version=c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3)
+        self.assertEqual(c.validate_envelope(v03), v03)
+        current = v03['request_body']['instructions']
+        self.assertEqual(current_v04.replace(c.TWO_LAYER_STRATEGIC_ROLE_GUIDANCE, '', 1), current)
+        self.assertEqual(v03['request_body']['input'], self.envelope['request_body']['input'])
+        self.assertEqual(v03['request_body']['text'], self.envelope['request_body']['text'])
+        self.assertIn('SATS is not restricted to research-only decisions', current_v04)
+        self.assertIn('does not approve a three-carrier target split', current_v04)
+        self.assertIn('cash available by the actual due date', current_v04)
         self.assertEqual(current.replace(c.TWO_LAYER_CAPITAL_ACTION_GUIDANCE, '', 1).replace(c.TWO_LAYER_CONCENTRATION_GUIDANCE, '', 1), prior)
         self.assertNotIn('Capital action convergence', prior)
         for marker in ('value/deep-value opportunity from recovery confirmation',
