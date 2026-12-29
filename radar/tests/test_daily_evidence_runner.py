@@ -350,6 +350,51 @@ class DailyEvidenceRunnerTests(unittest.TestCase):
         )
 
 
+class DerivativeTransportReceiptTests(unittest.TestCase):
+    def test_failed_sources_retain_cause_without_creating_market_values(self):
+        from crt_radar.gpt_handoff import _bridge_market_context
+
+        fixture = DailyEvidenceRunnerTests()
+        fixture.setUp()
+        errors = {
+            "DOLLAR_STRENGTH_PROXY": "URLError: synthetic DNS failure",
+            "OPEN_INTEREST": "HTTPError: HTTP Error 451: synthetic restriction",
+            "FUNDING_RATE": "TimeoutError: synthetic connection timeout",
+            "OPEN_INTEREST_NOTIONAL": "HTTPError: HTTP Error 451: synthetic restriction",
+        }
+        for family, reason in errors.items():
+            source = fixture.registry.by_input_family(family)
+            fixture.overrides[source.source_id] = FetchResult(
+                source.source_id, "ERROR", error=reason, attempts=1)
+        with tempfile.TemporaryDirectory() as td:
+            gate = {}
+            pack = run_daily_evidence(
+                fixture.registry, observation_db=Path(td) / "observations.sqlite3",
+                fetch_overrides=fixture.overrides,
+                liquidation_aggregate_payload=fixture.aggregate(),
+                source_gate_capture=gate, now_ms=NOW_MS, generated_at_ms=NOW_MS)
+        rows = {row["input_family"]: row for row in gate["evidence"]}
+        unusable = {row["input_family"]: row for row in
+                    pack["data_health"]["unusable_or_missing_evidence"]}
+        bridge = _bridge_market_context(pack)
+        bridge_rows = {row["input_family"]: row for row in
+                       bridge["data_health"]["unusable_or_missing_evidence"]}
+        for family, reason in errors.items():
+            self.assertEqual(rows[family]["quality_state"], "TRANSPORT_ERROR")
+            self.assertEqual(rows[family]["quality_error"], reason)
+            self.assertIsNone(rows[family]["payload_hash"])
+            self.assertNotIn(family, gate["parsed"])
+            self.assertEqual(unusable[family]["quality_error"], reason)
+            self.assertIn(family + "_TRANSPORT_ERROR", gate["blocked_reasons"])
+            self.assertEqual(bridge_rows[family]["quality_state"], "TRANSPORT_ERROR")
+            # Keep existing privacy boundary: detailed local errors are not
+            # automatically sent to the model through the bridge.
+            self.assertNotIn("quality_error", bridge_rows[family])
+        self.assertEqual(pack["source_gate_run_id"], gate["run_id"])
+        self.assertEqual(pack["pack_state"], "BLOCKED")
+        self.assertEqual(pack["authority"]["external_action_authority"], "NONE")
+
+
 class LiquidationResearchWakeTests(unittest.TestCase):
     """Synthetic explicit classifications, not a real-market detection rule."""
 
