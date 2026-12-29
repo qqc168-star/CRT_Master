@@ -183,6 +183,47 @@ class DailyCapitalSourceTests(unittest.TestCase):
         self.assertEqual(result["binding"]["valid_until_ms"], NOW + 240_000)
         self.assertEqual(result["claim_states"]["spending_cap"]["amount_usd"], "800.00")
 
+    def _payment_policy(self, reserve):
+        from tests.test_fixed_income_summary import record, ms
+        from crt_radar.asset_strategy_delta import INCOME_INPUT_SCHEMA
+        period = {"start_ms": ms("2026-07-01"), "end_ms": ms("2027-01-01")}
+        confirmed = self.intent["confirmed_at_ms"]
+        goal = record("USER_CONFIRMED", version="synthetic-payment-policy",
+            as_of_ms=NOW, valid_until_ms=NOW + 240_000, period=period,
+            confirmed_at_ms=confirmed, source_ref={"source_as_of_ms": confirmed,
+                "evidence_hash": "a" * 64}, target_usd=1200, basis="NET",
+            first_remittance_date_ms=ms("2026-12-01"),
+            strategic_holding_min_months=96, payment_cash_reserve_usd=reserve)
+        return {"schema_version": INCOME_INPUT_SCHEMA, "period": period, "income_goal": goal}
+
+    def test_uncovered_payment_reserve_blocks_cash_without_erasing_broker(self):
+        self.prepare(fixed_income_inputs=self._payment_policy(90))
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("PAYMENT_RESERVE_NOT_COVERED", result["blockers"])
+        self.assertEqual(result["source"]["broker_observation"], self.broker)
+        self.assertIsNone(result["source"]["user_intent"])
+        self.assertEqual(result["claim_states"]["spending_cap"]["state"], "BLOCKED")
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
+        c.build_envelope(self.payload, result["source"], at_ms=NOW, full_decision=True)
+        bad = deepcopy(result["source"])
+        bad["user_intent"] = self.inputs["user_intent"]
+        with self.assertRaisesRegex(ValueError, "PAYMENT_RESERVE_NOT_COVERED"):
+            c.build_envelope(self.payload, bad, at_ms=NOW, full_decision=True)
+        old = c._build_envelope(self.payload, bad, at_ms=NOW, full_decision=True,
+            two_layer_version=c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3)
+        self.assertEqual(c.validate_envelope(old), old)
+
+    def test_covered_payment_reserve_is_not_deducted_twice(self):
+        self.intent["reserved_usd"] = 90
+        self.inputs["user_intent"]["reserved_usd"] = 90
+        self.prepare(fixed_income_inputs=self._payment_policy(90))
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertEqual(result["claim_states"]["spending_cap"]["amount_usd"], "710.00")
+        self.assertEqual(result["source"]["user_intent"]["reserved_usd"], 90)
+        c.build_envelope(self.payload, result["source"], at_ms=NOW, full_decision=True)
+
     def test_legacy_intent_never_invents_no_leverage_or_full_approval(self):
         self.inputs.pop("user_intent")
         self.prepare()
