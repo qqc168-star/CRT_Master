@@ -390,6 +390,23 @@ class FixedIncomeTests(unittest.TestCase):
         self.inputs["income_goal"]["strategic_holding_min_months"] = 48
         self.assertIsNone(self.build()["income_goal"]["target_usd"])
 
+    def test_payment_reserve_and_past_due_date_are_not_payment_receipts(self):
+        goal = self.inputs["income_goal"]
+        goal.update(first_remittance_date_ms=NOW - 1000, payment_cash_reserve_usd=250)
+        seal(goal)
+        result = self.build()["income_goal"]
+        self.assertEqual(result["first_remittance_date_ms"], NOW - 1000)
+        self.assertEqual(result["first_remittance_state"], "PAST_DATE_PAYMENT_UNVERIFIED")
+        self.assertEqual(result["payment_cash_reserve_usd"], 250)
+        self.assertEqual(result["payment_cash_reserve_state"], "USER_CONFIRMED")
+        self.assertNotEqual(result["target_usd"], result["payment_cash_reserve_usd"])
+        for invalid in (True, -1, None, "NaN"):
+            goal["payment_cash_reserve_usd"] = invalid
+            seal(goal)
+            result = self.build()["income_goal"]
+            self.assertIsNone(result["payment_cash_reserve_usd"])
+            self.assertEqual(result["payment_cash_reserve_state"], "BLOCKED_INVALID_RESERVE")
+
     def test_confirmed_gross_goal_without_tax_and_unconfirmed_remittance(self):
         self.inputs.pop("tax")
         self.inputs["income_goal"]["basis"] = "GROSS"
@@ -613,7 +630,8 @@ class FixedIncomeTests(unittest.TestCase):
         # A deliberately different synthetic policy must survive the same-event
         # bridge, rather than falling back to the legacy profile's goal.
         shifted["income_goal"].update(target_usd=1300,
-            first_remittance_date_ms=ms("2026-11-20"), strategic_holding_min_months=96)
+            first_remittance_date_ms=ms("2026-11-20"), strategic_holding_min_months=96,
+            payment_cash_reserve_usd=0)
         seal(shifted["income_goal"])
         # Running at NOW avoids any fabricated rebinding; market inputs are stale.
         with tempfile.TemporaryDirectory() as td:
@@ -637,6 +655,8 @@ class FixedIncomeTests(unittest.TestCase):
             self.assertEqual(goal["first_remittance_date_ms"], ms("2026-11-20"))
             self.assertEqual(goal["strategic_holding_min_months"], 96)
             self.assertEqual(goal["strategic_holding_horizon_state"], "USER_CONFIRMED")
+            self.assertEqual(goal["payment_cash_reserve_usd"], 0)
+            self.assertEqual(goal["payment_cash_reserve_state"], "USER_CONFIRMED")
             self.assertEqual(market["asset_strategy_delta"]["income_engine"]["totals"]["future_undeclared"]["state"], "ESTIMATE")
             self.assertEqual(source["governance"], c.LOCKS)
             self.assertNotIn("IBKR_ACCOUNT", json.dumps(projection))
