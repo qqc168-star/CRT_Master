@@ -995,6 +995,13 @@ def build_daily_capital_source(
         c.require("task" in decision_inputs and "evidence_validity" in decision_inputs, "FULL_DECISION_TASK_AND_VALIDITY_REQUIRED")
         adapter = adapt_capital_intent(user_capital_intent, decision_inputs.get("user_intent"))
         c.require("CAPITAL_INTENT_IDENTITY_MISMATCH" not in adapter["blockers"], "CAPITAL_INTENT_IDENTITY_MISMATCH")
+        income = (pack.get("asset_strategy_delta") or {}).get("income_engine") or {}
+        reserve_blocker = c.income_payment_reserve_blocker(income.get("income_goal"), adapter["full_decision_intent"])
+        if reserve_blocker is not None:
+            # Retain broker, evidence, and independent HOLD/SELL claims. Do not
+            # publish a precise new-cash budget from an unreconciled reserve.
+            adapter["blockers"].append(reserve_blocker)
+            adapter["full_decision_intent"] = None
         q = decision_inputs.get("qualification")
         if q is not None:
             c.require(q.get("observation_hash") == (expected.get("broker_observed") or {}).get("observation_hash"),
