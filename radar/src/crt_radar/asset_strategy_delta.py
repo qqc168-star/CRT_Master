@@ -453,6 +453,13 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                                    gap_usd=_money(max(Decimal(0), target - cash)), coverage_ratio=float(cash / target))
         except (KeyError, ValueError):
             goal_result["reason"] = "INCOME_GOAL_INVALID"
+    # A stale/invalid new-policy proof cannot silently revert to the legacy
+    # no-reserve-check path. Retain the missing qualification, never its value.
+    if (isinstance(goal, dict) and any(key in goal for key in
+            ("strategic_holding_min_months", "payment_cash_reserve_usd"))
+            and "payment_cash_reserve_state" not in goal_result):
+        goal_result["payment_cash_reserve_usd"] = None
+        goal_result["payment_cash_reserve_state"] = "UNCONFIRMED_OR_INVALID_POLICY_PROOF"
     result = {"schema_version": INCOME_SCHEMA, "state": "AVAILABLE" if all(r["state"] != "BLOCKED" for r in totals.values()) else "PARTIAL",
               "as_of_ms": at_ms, "period": period, "assets": assets, "totals": totals, "income_goal": goal_result,
               **({"income_asset_scope": list(active_assets),
