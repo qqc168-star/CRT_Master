@@ -891,6 +891,9 @@ def run_source_gate(
         if fetched.status != "OK":
             blocked.append(f"{family}_TRANSPORT_ERROR")
             quality_state = "TRANSPORT_ERROR"
+            # Preserve the original transport failure, as in the other
+            # families below. A generic blocker is not a root-cause receipt.
+            quality_error = fetched.error
         else:
             try:
                 parser = PARSERS[spec.parser_id]
