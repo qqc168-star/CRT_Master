@@ -216,6 +216,32 @@ def _qualified(source, at_ms):
     return q
 
 
+def income_payment_reserve_blocker(goal, intent):
+    """Check explicit current payment reserve against the existing TOTAL reserve.
+
+    Older policy records retain their historical meaning. Neither a yield goal
+    nor a past due date alone proves an unpaid obligation. A confirmed zero
+    payment reserve is permitted (e.g. separately funded or already paid).
+    """
+    if not isinstance(goal, dict) or not any(
+            key in goal for key in ("strategic_holding_horizon_state", "payment_cash_reserve_state")):
+        return None
+    if goal.get("payment_cash_reserve_state") != "USER_CONFIRMED":
+        return "PAYMENT_CASH_RESERVE_UNCONFIRMED"
+    try:
+        require(isinstance(intent, dict) and intent.get("source") == "USER_CONFIRMED",
+                "PAYMENT_RESERVE_INTENT_UNCONFIRMED")
+        policy_clock = (goal.get("source") or {}).get("source_as_of_ms")
+        intent_clock = intent.get("confirmed_at_ms")
+        require(type(policy_clock) is int and type(intent_clock) is int
+                and 0 < policy_clock <= intent_clock, "PAYMENT_RESERVE_INTENT_STALE")
+        require(number(intent.get("reserved_usd")) >= number(goal.get("payment_cash_reserve_usd")),
+                "PAYMENT_RESERVE_NOT_COVERED")
+    except (ValueError, TypeError, KeyError, InvalidOperation) as exc:
+        return str(exc)
+    return None
+
+
 def normalize_spending_cap(source, *, at_ms):
     """Do not change analysis_cash_budget_usd. No proceeds or leverage inputs.
 
@@ -1100,6 +1126,11 @@ def _build_envelope(payload, source, *, at_ms, full_decision=False, legacy_refer
     semantic_catalog = (semantic_evidence_catalog(projection)
                         if full_decision and not legacy_references and not legacy_semantics else None)
     two_layer = semantic_catalog is not None and not legacy_two_layer
+    if two_layer and two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION and source.get("user_intent") is not None:
+        from .gpt_handoff import expand_bridge_field_names
+        income = (expand_bridge_field_names(payload)["market_context"].get("asset_strategy_delta") or {}).get("income_engine") or {}
+        blocker = income_payment_reserve_blocker(income.get("income_goal"), source["user_intent"])
+        require(blocker is None, blocker)
     serialized = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if not full_decision:
         require(len(serialized.encode("utf-8")) <= MAX_INPUT_UTF8_BYTES, "CAPITAL_INPUT_CAPACITY_EXCEEDED")
