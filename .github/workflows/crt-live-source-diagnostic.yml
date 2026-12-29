@@ -5,6 +5,8 @@ on:
       - '.github/workflows/crt-live-source-diagnostic.yml'
       - 'radar/src/crt_radar/source_gate_runner.py'
       - 'radar/src/crt_radar/issuer_live_archive.py'
+      - 'radar/src/crt_radar/issuer_ratio_market_health_source.py'
+      - 'radar/src/crt_radar/issuer_disclosed_selection.py'
   workflow_dispatch:
 permissions:
   contents: read
