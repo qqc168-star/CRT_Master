@@ -578,9 +578,9 @@ def build_asset_strategy_delta(
     }
 
     if "SATS" in income["assets"]:
-        result["assets"]["SATS"] = {"role": "INCOME_RESEARCH_CANDIDATE",
-            "strategy_delta": "REVIEW_EXISTING_EXPOSURE_NO_APPROVED_TARGET",
-            "decision_support": "RESEARCH_ONLY", "quantitative": income["assets"]["SATS"]}
+        result["assets"]["SATS"] = {"role": "INCOME_ENGINE",
+            "strategy_delta": sata_delta,
+            "decision_support": "READY_FOR_ANALYST", "quantitative": income["assets"]["SATS"]}
 
     if qualified_equity_prices is not None:
         # Sourced price facts supplement review; they grant no role, budget or
