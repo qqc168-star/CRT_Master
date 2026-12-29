@@ -697,7 +697,7 @@ def build_evidence_pack(
     # Income facts do not depend on BTC research. Preserve unrelated legacy
     # bridges: an entirely absent income source is not a new market section.
     income_facts_present = any(
-        isinstance(fact, dict) and fact.get("security_id") in {"SEC-STRC-PERP", "SATA"}
+        isinstance(fact, dict) and fact.get("security_id") in {"SEC-STRC-PERP", "SATA", "SATS"}
         for event in (pack.get("issuer_announcement_wake") or {}).get("new_events", [])
         for fact in event.get("normalized_facts", [])
     )
