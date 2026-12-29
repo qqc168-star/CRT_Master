@@ -155,7 +155,11 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertIn("SATS", out["totals"]["future_undeclared"]["missing_assets"])
         result = build_asset_strategy_delta(btc_entry_gate=None, assumption_watch=None,
             private_context=self.private, fixed_income_inputs=self.inputs, at_ms=NOW)
-        self.assertEqual(result["assets"]["SATS"]["role"], "INCOME_RESEARCH_CANDIDATE")
+        self.assertEqual(result["assets"]["SATS"]["role"], "INCOME_ENGINE")
+        self.assertEqual(result["assets"]["SATS"]["decision_support"], "READY_FOR_ANALYST")
+        self.assertEqual(result["assets"]["SATS"]["quantitative"]["current_terms"]["state"], "BLOCKED")
+        self.assertEqual(result["assets"]["SATS"]["quantitative"]["allocation_authority"], "NOT_APPROVED")
+        self.assertIsNone(result["assets"]["SATS"]["quantitative"]["credited"]["net_usd"])
         self.assertEqual(result["action_output"], "NONE")
 
     def test_dual_current_terms_and_estimates_do_not_qualify_self_signed_ledger(self):
