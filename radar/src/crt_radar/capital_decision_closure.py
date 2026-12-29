@@ -216,7 +216,7 @@ def _qualified(source, at_ms):
     return q
 
 
-def income_payment_reserve_blocker(goal, intent):
+def income_payment_reserve_blocker(goal, intent, *, require_current_policy=False):
     """Check explicit current payment reserve against the existing TOTAL reserve.
 
     Older policy records retain their historical meaning. Neither a yield goal
@@ -225,7 +225,19 @@ def income_payment_reserve_blocker(goal, intent):
     """
     if not isinstance(goal, dict) or not any(
             key in goal for key in ("strategic_holding_horizon_state", "payment_cash_reserve_state")):
-        return None
+        return "CURRENT_INCOME_PAYMENT_POLICY_REQUIRED" if require_current_policy else None
+    if require_current_policy:
+        if (goal.get("strategic_holding_horizon_state") != "USER_CONFIRMED"
+                or type(goal.get("strategic_holding_min_months")) is not int
+                or goal["strategic_holding_min_months"] <= 0
+                or goal.get("basis") != "NET"
+                or type(goal.get("first_remittance_date_ms")) is not int
+                or goal["first_remittance_date_ms"] <= 0):
+            return "CURRENT_INCOME_PAYMENT_POLICY_INCOMPLETE"
+        try:
+            number(goal.get("target_usd"), positive=True)
+        except ValueError:
+            return "CURRENT_INCOME_PAYMENT_POLICY_INCOMPLETE"
     if goal.get("payment_cash_reserve_state") != "USER_CONFIRMED":
         return "PAYMENT_CASH_RESERVE_UNCONFIRMED"
     try:
