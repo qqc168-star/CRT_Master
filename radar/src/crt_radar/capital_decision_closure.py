@@ -786,8 +786,24 @@ TWO_LAYER_CONCENTRATION_GUIDANCE = (
 )
 
 
+# V0.1–V0.3 remain byte-for-byte replayable. Apply corrections only to
+# the unreleased V0.4 candidate, before appending its current guidance.
+_STRATEGIC_ROLE_V04_REPLACEMENTS = (
+    ("Combined STRC/SATA income-goal coverage", "Combined STRC/SATA/SATS income-goal coverage"),
+    ("Review both assets' risks with BTC strategy", "Review each income asset's risks with BTC strategy"),
+    ("STRC/SATA are not subject to the", "STRC/SATA/SATS are not subject to the"),
+    ("MSTR, ASST, STRC and SATA are the four lower-layer US security tools, not five peer assets.",
+     "MSTR, ASST, STRC, SATA and SATS are lower-layer US security tools, not peers of BTC."),
+    ("STRC/SATA require their own yield/distribution", "STRC/SATA/SATS require their own yield/distribution"),
+    ("Keep STRC/SATA approved policy separate from SATS research.",
+     "Keep approved income roles separate from unapproved target weights and research-only evidence."),
+    ("Do not apply MSTR/ASST mNAV requirements to STRC/SATA or research-only SATS.",
+     "Do not apply MSTR/ASST mNAV requirements to STRC/SATA/SATS."),
+)
+
+
 TWO_LAYER_STRATEGIC_ROLE_GUIDANCE = (
-    "\nCurrent strategic role alignment supersedes conflicting earlier role wording in this request: "
+    "\nCurrent strategic role alignment: "
     "BTC is the strategic acquisition benchmark; MSTR and ASST compete as growth tools; "
     "STRC, SATA and SATS compete as income tools, including existing exposure and proposed changes. "
     "SATS is not restricted to research-only decisions because of its ticker or prior role. "
@@ -804,7 +820,14 @@ TWO_LAYER_STRATEGIC_ROLE_GUIDANCE = (
 
 def request_instructions(source, semantic_catalog=None, *, two_layer=False,
                          two_layer_version=TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
-    instructions = REFERENCE_INSTRUCTIONS if semantic_catalog is None else INSTRUCTIONS + (
+    base = REFERENCE_INSTRUCTIONS if semantic_catalog is None else INSTRUCTIONS
+    layer = TWO_LAYER_INSTRUCTIONS
+    # Correct static instructions, never request-specific evidence values.
+    if two_layer and two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+        for old, new in _STRATEGIC_ROLE_V04_REPLACEMENTS:
+            base = base.replace(old, new)
+            layer = layer.replace(old, new)
+    instructions = base if semantic_catalog is None else base + (
         "\nBound factual claim catalog (JSON pointers into this supplied projection):\n" + json.dumps(
             semantic_catalog, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     if two_layer:
@@ -812,7 +835,7 @@ def request_instructions(source, semantic_catalog=None, *, two_layer=False,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION), "CAPITAL_ENVELOPE_MISMATCH")
-        instructions += TWO_LAYER_INSTRUCTIONS
+        instructions += layer
         if two_layer_version != TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1:
             instructions += TWO_LAYER_CAPITAL_ACTION_GUIDANCE
         if two_layer_version in (TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3, TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
