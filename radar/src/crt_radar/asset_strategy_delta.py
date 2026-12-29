@@ -425,6 +425,15 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
             goal_result.update(target_usd=float(target), basis=goal["basis"], source=_public_proof(goal), first_remittance_date_ms=remittance)
             goal_result["reason"] = "INCOME_COMPONENTS_OR_NET_QUALIFICATION_INCOMPLETE"
             goal_result["first_remittance_state"] = "CONFIRMED" if remittance is not None else "UNCONFIRMED"
+            # Optional user-confirmed policy travels in the same period-bound
+            # proof. Never infer a horizon from the asset, or convert it to
+            # a lock on protective sales. Older inputs retain their shape.
+            if "strategic_holding_min_months" in goal:
+                months = goal["strategic_holding_min_months"]
+                valid_months = type(months) is int and months > 0
+                goal_result["strategic_holding_min_months"] = months if valid_months else None
+                goal_result["strategic_holding_horizon_state"] = (
+                    "USER_CONFIRMED" if valid_months else "BLOCKED_INVALID_HORIZON")
             values = [totals[c][basis] for c in totals]
             if all(v is not None for v in values):
                 cash = sum((_amount(v) for v in values), Decimal(0))
