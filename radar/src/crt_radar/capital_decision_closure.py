@@ -22,7 +22,8 @@ EVIDENCE_REFERENCE_CONTRACT_VERSION = "CRT_CAPITAL_EVIDENCE_REFERENCES_V0.1"
 DECISION_SEMANTICS_CONTRACT_VERSION = "CRT_CAPITAL_DECISION_SEMANTICS_V0.1"
 TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.1"
 TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.2"
-TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.3"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.3"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.4"
 LOCKS = {"production": "NOT_APPROVED", "external_action_authority": "NONE",
          "capital_decision_authority": "USER_ONLY", "machine_execution": "FORBIDDEN"}
 ACTIONS = ("BUY", "SELL", "HOLD", "WAIT", "ROTATE")
@@ -759,6 +760,22 @@ TWO_LAYER_CONCENTRATION_GUIDANCE = (
 )
 
 
+TWO_LAYER_STRATEGIC_ROLE_GUIDANCE = (
+    "\nCurrent strategic role alignment supersedes conflicting earlier role wording in this request: "
+    "BTC is the strategic acquisition benchmark; MSTR and ASST compete as growth tools; "
+    "STRC, SATA and SATS compete as income tools, including existing exposure and proposed changes. "
+    "SATS is not restricted to research-only decisions because of its ticker or prior role. "
+    "This does not approve a three-carrier target split, any trade, or unqualified terms. "
+    "Use the user-confirmed strategic income holding horizon and dated net income/payment obligations "
+    "from qualified inputs; never substitute an old amount, infer a second obligation, or hard-code private policy. "
+    "For strategic income holdings compare sustained distributions, actual payment capacity, principal safety "
+    "and surplus realized net income available for growth after obligations. Do not routinely liquidate principal; "
+    "evaluate evidence-supported protective exits and user-authorized tactical exceptions separately. "
+    "Distinguish income capacity from cash available by the actual due date. Missing approved target weights "
+    "block exact target allocation, not all supported asset-level analysis. Preserve all evidence and authority locks. "
+)
+
+
 def request_instructions(source, semantic_catalog=None, *, two_layer=False,
                          two_layer_version=TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
     instructions = REFERENCE_INSTRUCTIONS if semantic_catalog is None else INSTRUCTIONS + (
@@ -767,12 +784,15 @@ def request_instructions(source, semantic_catalog=None, *, two_layer=False,
     if two_layer:
         require(two_layer_version in (TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2,
+                                      TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION), "CAPITAL_ENVELOPE_MISMATCH")
         instructions += TWO_LAYER_INSTRUCTIONS
         if two_layer_version != TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1:
             instructions += TWO_LAYER_CAPITAL_ACTION_GUIDANCE
-        if two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+        if two_layer_version in (TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3, TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
             instructions += TWO_LAYER_CONCENTRATION_GUIDANCE
+        if two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+            instructions += TWO_LAYER_STRATEGIC_ROLE_GUIDANCE
     return instructions + "\nAllowed supporting_evidence reference catalog (code: meanings):\n" + json.dumps(
         evidence_reference_catalog(source), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
