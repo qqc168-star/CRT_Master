@@ -633,6 +633,7 @@ def run_daily_evidence(
     btc_long_horizon_inputs: dict[str, Any] | None = None,
     portfolio_allocation_inputs: dict[str, Any] | None = None,
     fixed_income_inputs: dict[str, Any] | None = None,
+    previous_income_policy_anchor: Any = None,
     btc_etf_archive: dict[str, Any] | None = None,
     fetch_overrides: dict[str, FetchResult] | None = None,
     liquidation_aggregate_payload: dict[str, Any] | None = None,
@@ -853,6 +854,7 @@ def run_daily_evidence(
         btc_long_horizon_context=btc_long_horizon_context,
         portfolio_allocation_inputs=portfolio_allocation_inputs,
         fixed_income_inputs=fixed_income_inputs,
+        previous_income_policy_anchor=previous_income_policy_anchor,
         btc_etf_archive=btc_etf_archive,
         dvol_regime_watch=dvol_regime_watch,
         reanalysis_wake=reanalysis_wake,
@@ -1285,6 +1287,12 @@ def main(argv: list[str] | None = None) -> int:
                        if args.capital_decision_inputs is not None else None)
     previous_pack = _load_previous_evidence_pack(args.output)
     previous_profile = (previous_pack or {}).get("private_context", {}).get("profile", {})
+    from .asset_strategy_delta import income_policy_anchor
+    prior_goal = (((previous_pack or {}).get("asset_strategy_delta") or {})
+                  .get("income_engine") or {}).get("income_goal") or {}
+    previous_income_policy_anchor = prior_goal.get("policy_anchor")
+    if previous_income_policy_anchor is None:
+        previous_income_policy_anchor = income_policy_anchor(prior_goal)
     btc_entry_gate_context = load_btc_entry_gate_context(args.btc_entry_context)
     assumption_watch_context = load_assumption_watch_context(args.assumption_context)
     mstr_asst_market_health = (
@@ -1386,6 +1394,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.treasury_company_ct_inputs is not None else None
         ),
         btc_etf_archive=etf_archive,
+        previous_income_policy_anchor=previous_income_policy_anchor,
         fixed_income_inputs=(
             _load_json_object(args.fixed_income_inputs, label="Fixed income inputs")
             if args.fixed_income_inputs is not None else None

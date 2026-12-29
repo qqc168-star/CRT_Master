@@ -226,6 +226,10 @@ def income_payment_reserve_blocker(goal, intent, *, require_current_policy=False
     if not isinstance(goal, dict) or not any(
             key in goal for key in ("strategic_holding_horizon_state", "payment_cash_reserve_state")):
         return "CURRENT_INCOME_PAYMENT_POLICY_REQUIRED" if require_current_policy else None
+    if goal.get("payment_cash_reserve_state") in {
+            "INCOME_POLICY_VERSION_ROLLBACK", "INCOME_POLICY_CONFIRMATION_CONFLICT",
+            "PREVIOUS_INCOME_POLICY_ANCHOR_INVALID", "CURRENT_INCOME_PAYMENT_POLICY_REQUIRED"}:
+        return goal["payment_cash_reserve_state"]
     if require_current_policy:
         if (goal.get("strategic_holding_horizon_state") != "USER_CONFIRMED"
                 or type(goal.get("strategic_holding_min_months")) is not int

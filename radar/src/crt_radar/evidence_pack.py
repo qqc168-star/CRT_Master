@@ -406,6 +406,7 @@ def build_evidence_pack(
     btc_long_horizon_context: dict[str, Any] | None = None,
     portfolio_allocation_inputs: dict[str, Any] | None = None,
     fixed_income_inputs: dict[str, Any] | None = None,
+    previous_income_policy_anchor: Any = None,
     btc_etf_archive: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(source_gate, dict):
@@ -703,6 +704,7 @@ def build_evidence_pack(
     )
     capital_observed = ((private_context or {}).get("profile", {}).get("capital_reconciliation") or {}).get("broker_observed")
     if (assumption_watch_context is not None or fixed_income_inputs is not None
+            or previous_income_policy_anchor is not None
             or capital_observed is not None or income_facts_present or "qualified_equity_prices" in pack):
         pack["asset_strategy_delta"] = build_asset_strategy_delta(
             btc_entry_gate=btc_entry_gate, assumption_watch=assumption_watch,
@@ -710,6 +712,7 @@ def build_evidence_pack(
             portfolio_allocation_context=pack.get("portfolio_allocation_context"),
             issuer_announcement_wake=pack.get("issuer_announcement_wake"),
             fixed_income_inputs=fixed_income_inputs, at_ms=generated_at,
+            previous_income_policy_anchor=previous_income_policy_anchor,
             qualified_equity_prices=pack.get("qualified_equity_prices"),
         )
     if btc_etf_archive is not None:

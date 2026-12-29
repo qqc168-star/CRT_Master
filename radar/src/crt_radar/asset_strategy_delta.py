@@ -235,8 +235,68 @@ def income_capital_competition(*, initial_usd, terminal_btc_price_usd, initial_b
         return {**blocked, "reason": str(exc)}
 
 
+def income_policy_anchor(goal):
+    """Identity of confirmed policy values, independent of a refreshed proof."""
+    if not isinstance(goal, dict):
+        return None
+    source = goal.get("source")
+    clock = source.get("source_as_of_ms") if isinstance(source, dict) else None
+    if (type(clock) is not int or clock <= 0
+            or goal.get("strategic_holding_horizon_state") != "USER_CONFIRMED"
+            or goal.get("payment_cash_reserve_state") != "USER_CONFIRMED"
+            or goal.get("basis") != "NET"
+            or type(goal.get("strategic_holding_min_months")) is not int
+            or goal["strategic_holding_min_months"] <= 0
+            or type(goal.get("first_remittance_date_ms")) is not int
+            or goal["first_remittance_date_ms"] <= 0):
+        return None
+    try:
+        target = _amount(goal.get("target_usd"))
+        reserve = _amount(goal.get("payment_cash_reserve_usd"))
+        if target <= 0:
+            return None
+        values = {"target_usd": str(target.normalize()), "basis": "NET",
+                  "first_remittance_date_ms": goal["first_remittance_date_ms"],
+                  "strategic_holding_min_months": goal["strategic_holding_min_months"],
+                  "payment_cash_reserve_usd": str(reserve.normalize())}
+        return {"confirmed_at_ms": clock, "policy_value_hash": _hash(values)}
+    except (ValueError, TypeError, InvalidOperation):
+        return None
+
+
+def guard_income_policy(goal, previous_anchor, *, at_ms):
+    """Carry prior policy identity across gaps, never its spendable amounts."""
+    current = income_policy_anchor(goal)
+    prior = previous_anchor
+    reason = None
+    if prior is not None:
+        if (not isinstance(prior, dict) or set(prior) != {"confirmed_at_ms", "policy_value_hash"}
+                or type(prior.get("confirmed_at_ms")) is not int
+                or not 0 < prior["confirmed_at_ms"] <= at_ms
+                or not isinstance(prior.get("policy_value_hash"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", prior["policy_value_hash"]) is None):
+            reason = "PREVIOUS_INCOME_POLICY_ANCHOR_INVALID"
+            prior = {"confirmed_at_ms": None, "policy_value_hash": None}
+        elif current is None:
+            reason = "CURRENT_INCOME_PAYMENT_POLICY_REQUIRED"
+        elif current["confirmed_at_ms"] < prior["confirmed_at_ms"]:
+            reason = "INCOME_POLICY_VERSION_ROLLBACK"
+        elif (current["confirmed_at_ms"] == prior["confirmed_at_ms"]
+                and current["policy_value_hash"] != prior["policy_value_hash"]):
+            reason = "INCOME_POLICY_CONFIRMATION_CONFLICT"
+    if reason is not None:
+        return {"state": "BLOCKED", "reason": reason, "target_usd": None,
+                "gap_usd": None, "coverage_ratio": None, "first_remittance_date_ms": None,
+                "payment_cash_reserve_usd": None, "payment_cash_reserve_state": reason,
+                "policy_anchor": deepcopy(prior)}
+    if current is not None:
+        goal["policy_anchor"] = current
+    return goal
+
+
 def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake: Any = None,
-                               inputs: Any = None, at_ms: int = 0) -> dict[str, Any]:
+                               inputs: Any = None, at_ms: int = 0,
+                               previous_income_policy_anchor: Any = None) -> dict[str, Any]:
     """Extend the existing income engine; independent of BTC research or trades.
 
     Inputs are read-only, source-bound records, never synthesized from legacy
@@ -460,6 +520,7 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
             and "payment_cash_reserve_state" not in goal_result):
         goal_result["payment_cash_reserve_usd"] = None
         goal_result["payment_cash_reserve_state"] = "UNCONFIRMED_OR_INVALID_POLICY_PROOF"
+    goal_result = guard_income_policy(goal_result, previous_income_policy_anchor, at_ms=at_ms)
     result = {"schema_version": INCOME_SCHEMA, "state": "AVAILABLE" if all(r["state"] != "BLOCKED" for r in totals.values()) else "PARTIAL",
               "as_of_ms": at_ms, "period": period, "assets": assets, "totals": totals, "income_goal": goal_result,
               **({"income_asset_scope": list(active_assets),
@@ -494,6 +555,7 @@ def build_asset_strategy_delta(
     portfolio_allocation_context: dict[str, Any] | None = None,
     issuer_announcement_wake: dict[str, Any] | None = None,
     fixed_income_inputs: dict[str, Any] | None = None,
+    previous_income_policy_anchor: Any = None,
     qualified_equity_prices: dict[str, Any] | None = None,
     at_ms: int = 0,
 ) -> dict[str, Any]:
@@ -530,7 +592,8 @@ def build_asset_strategy_delta(
         btc_delta = "STRENGTHEN_WATCH"
 
     income = build_fixed_income_summary(private_context=private_context, issuer_announcement_wake=issuer_announcement_wake,
-                                        inputs=fixed_income_inputs, at_ms=at_ms)
+                                        inputs=fixed_income_inputs, at_ms=at_ms,
+                                        previous_income_policy_anchor=previous_income_policy_anchor)
 
     strc_delta = "BLOCKED_INCOME_PROFILE"
     sata_delta = "BLOCKED_INCOME_PROFILE"

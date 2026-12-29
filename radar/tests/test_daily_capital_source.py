@@ -220,6 +220,50 @@ class DailyCapitalSourceTests(unittest.TestCase):
         self.assertIn("CURRENT_INCOME_PAYMENT_POLICY_REQUIRED", result["blockers"])
         self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
 
+    def test_policy_identity_survives_missing_cycle_and_rejects_rollback(self):
+        from crt_radar.asset_strategy_delta import guard_income_policy, income_policy_anchor
+        goal = {"source": {"source_as_of_ms": NOW - 2000},
+                "strategic_holding_horizon_state": "USER_CONFIRMED",
+                "strategic_holding_min_months": 96, "basis": "NET",
+                "first_remittance_date_ms": NOW + 10000, "target_usd": 1300,
+                "payment_cash_reserve_usd": 90, "payment_cash_reserve_state": "USER_CONFIRMED"}
+        old = income_policy_anchor(goal)
+        newer = deepcopy(goal)
+        newer["source"]["source_as_of_ms"] += 500
+        newer["target_usd"] = 1100
+        accepted = guard_income_policy(newer, old, at_ms=NOW)
+        anchor = accepted["policy_anchor"]
+        self.assertGreater(anchor["confirmed_at_ms"], old["confirmed_at_ms"])
+        missing = guard_income_policy({}, anchor, at_ms=NOW)
+        self.assertEqual(missing["policy_anchor"], anchor)
+        self.assertIsNone(missing["target_usd"])
+        rollback = guard_income_policy(goal, missing["policy_anchor"], at_ms=NOW)
+        self.assertEqual(rollback["reason"], "INCOME_POLICY_VERSION_ROLLBACK")
+        self.assertEqual(rollback["policy_anchor"], anchor)
+        conflict = deepcopy(newer)
+        conflict["payment_cash_reserve_usd"] = 0
+        self.assertEqual(guard_income_policy(conflict, anchor, at_ms=NOW)["reason"],
+                         "INCOME_POLICY_CONFIRMATION_CONFLICT")
+        refreshed = deepcopy(newer)
+        refreshed["source"]["proof_hash"] = "different-transport-proof"
+        self.assertEqual(guard_income_policy(refreshed, anchor, at_ms=NOW)["policy_anchor"], anchor)
+
+    def test_known_newer_policy_blocks_daily_rollback(self):
+        from crt_radar.asset_strategy_delta import income_policy_anchor
+        prior = income_policy_anchor({"source": {"source_as_of_ms": NOW},
+            "strategic_holding_horizon_state": "USER_CONFIRMED", "strategic_holding_min_months": 96,
+            "basis": "NET", "first_remittance_date_ms": NOW + 10000, "target_usd": 1100,
+            "payment_cash_reserve_usd": 90, "payment_cash_reserve_state": "USER_CONFIRMED"})
+        self.prepare(previous_income_policy_anchor=prior)
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("INCOME_POLICY_VERSION_ROLLBACK", result["blockers"])
+        self.assertEqual(result["source"]["broker_observation"], self.broker)
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
+        summary = self.pack["asset_strategy_delta"]["income_engine"]
+        self.assertEqual(summary["income_goal"]["policy_anchor"], prior)
+        self.assertIsNone(summary["income_goal"]["target_usd"])
+
     def test_uncovered_payment_reserve_blocks_cash_without_erasing_broker(self):
         self.prepare(fixed_income_inputs=self._payment_policy(90))
         result = self.bind()
