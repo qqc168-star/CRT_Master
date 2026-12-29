@@ -100,7 +100,7 @@ class TwoLayerReasoningReplayTests(unittest.TestCase):
         self.assertNotEqual(old['request_hash'], self.envelope['request_hash'])
         prior = old['request_body']['instructions']
         current = self.envelope['request_body']['instructions']
-        self.assertEqual(current.replace(c.TWO_LAYER_CAPITAL_ACTION_GUIDANCE, '', 1), prior)
+        self.assertEqual(current.replace(c.TWO_LAYER_CAPITAL_ACTION_GUIDANCE, '', 1).replace(c.TWO_LAYER_CONCENTRATION_GUIDANCE, '', 1), prior)
         self.assertNotIn('Capital action convergence', prior)
         for marker in ('value/deep-value opportunity from recovery confirmation',
                        'zero issuance or one unavailable instrument',
@@ -108,6 +108,13 @@ class TwoLayerReasoningReplayTests(unittest.TestCase):
                        'supported conditional formula, bound or event',
                        'No new fields, scores or trade authority'):
             self.assertIn(marker, current)
+        v02 = c._build_envelope(self.payload, self.source, at_ms=NOW, full_decision=True,
+            two_layer_version=c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2)
+        self.assertEqual(c.validate_envelope(v02), v02)
+        self.assertEqual(current.replace(c.TWO_LAYER_CONCENTRATION_GUIDANCE, '', 1),
+                         v02['request_body']['instructions'])
+        self.assertIn('never use concentration alone', current)
+        self.assertIn('net BTC opportunity costs', current)
         changed = deepcopy(old)
         changed['two_layer_analysis_contract'] = c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION
         changed['request_hash'] = c.digest({k: v for k, v in changed.items() if k != 'request_hash'})
