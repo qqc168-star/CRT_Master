@@ -117,6 +117,65 @@ class DailyEvidenceRunnerTests(unittest.TestCase):
         base["snapshot_hash"] = sha256_hex(canonical_json_bytes(base))
         return base
 
+    def test_collector_snapshot_file_to_gate_pack_and_local_bridge(self):
+        from crt_radar.daily_evidence_runner import _load_liquidation_snapshot
+        from crt_radar.liquidation_aggregator import LiquidationStore
+        from crt_radar.liquidation_collector import PersistentLiquidationCollector
+        from crt_radar.gpt_handoff import _bridge_market_context
+        from crt_radar.source_registry import canonical_json_bytes, sha256_hex
+
+        # Synthetic connection history: tests the actual collector writer and
+        # reader, not live exchange coverage or an economic zero.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = LiquidationStore(root / "collector")
+            session = store.begin_session(opened_ms=NOW_MS - 2 * 86400_000)
+            store.touch_session(session, heartbeat_ms=NOW_MS - 1000)
+            path = root / "incoming" / "l4" / "latest.json"
+            collector = PersistentLiquidationCollector(self.registry, store, snapshot_path=path)
+            emitted = collector._emit_snapshot(now_ms=NOW_MS - 1000)
+            loaded = _load_liquidation_snapshot(path)
+            self.assertEqual(emitted, loaded)
+            self.assertEqual(loaded["quality_state"], "VALID_FRESH_COMPLETE_COVERAGE")
+            gate = {}
+            pack = run_daily_evidence(self.registry, observation_db=root / "observations.sqlite3",
+                fetch_overrides=self.overrides, liquidation_aggregate_payload=loaded,
+                now_ms=NOW_MS, generated_at_ms=NOW_MS, source_gate_capture=gate)
+            row = next(x for x in gate["evidence"] if x["input_family"] == "LIQUIDATION_AGGREGATES")
+            self.assertEqual(row["payload_hash"], sha256_hex(canonical_json_bytes(emitted)))
+            self.assertEqual(row["quality_state"], "VALID_FRESH_COMPLETE_COVERAGE")
+            self.assertEqual(pack["source_gate_run_id"], gate["run_id"])
+            self.assertNotIn("LIQUIDATION_AGGREGATOR_REQUIRED", pack["data_health"]["critical_blockers"])
+            bridge = _bridge_market_context(pack)
+            self.assertEqual(bridge["layers"]["L4"], pack["layers"]["L4"])
+
+    def test_missing_or_malformed_snapshot_preserves_independent_evidence(self):
+        from crt_radar.daily_evidence_runner import _load_liquidation_snapshot
+        from crt_radar.liquidation_aggregator import write_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "latest.json"
+            self.assertIsNone(_load_liquidation_snapshot(path))
+            for raw in (b"{", b"\xff", b"[]", b'{"snapshot_hash":"bad"}'):
+                path.write_bytes(raw)
+                self.assertIsNone(_load_liquidation_snapshot(path))
+            with patch("crt_radar.daily_evidence_runner.load_verified_snapshot",
+                       side_effect=PermissionError("synthetic read failure")):
+                self.assertIsNone(_load_liquidation_snapshot(path))
+            # Recovery reads the newly written original, not cached data.
+            write_snapshot(self.aggregate(), path)
+            self.assertEqual(_load_liquidation_snapshot(path), self.aggregate())
+            path.write_bytes(b"{")
+            gate = {}
+            pack = run_daily_evidence(self.registry, observation_db=root / "observations.sqlite3",
+                fetch_overrides=self.overrides, liquidation_aggregate_payload=_load_liquidation_snapshot(path),
+                now_ms=NOW_MS, generated_at_ms=NOW_MS, source_gate_capture=gate)
+            self.assertIn("LIQUIDATION_AGGREGATOR_REQUIRED", pack["data_health"]["critical_blockers"])
+            self.assertNotIn("LIQUIDATION_AGGREGATES", gate["parsed"])
+            self.assertIn("DOLLAR_STRENGTH_PROXY", gate["parsed"])
+            self.assertIn("L2", pack["layers"])
+
     def test_gate_to_pack_first_run_is_partial_and_read_only(self):
         with tempfile.TemporaryDirectory() as td:
             pack = run_daily_evidence(
