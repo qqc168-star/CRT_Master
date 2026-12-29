@@ -7,6 +7,9 @@ on:
       - 'radar/src/crt_radar/issuer_live_archive.py'
       - 'radar/src/crt_radar/issuer_ratio_market_health_source.py'
       - 'radar/src/crt_radar/issuer_disclosed_selection.py'
+      - 'radar/src/crt_radar/daily_evidence_runner.py'
+      - 'radar/src/crt_radar/liquidation_collector.py'
+      - 'radar/src/crt_radar/liquidation_aggregator.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,8 +36,10 @@ jobs:
           import time
           from pathlib import Path
           from crt_radar.source_registry import SourceRegistry
-          from crt_radar.source_gate_runner import default_registry_path
-          from crt_radar.daily_evidence_runner import run_daily_evidence
+          from crt_radar.source_gate_runner import default_registry_path, probe_liquidation_stream
+          from crt_radar.daily_evidence_runner import run_daily_evidence, _load_liquidation_snapshot
+          from crt_radar.liquidation_aggregator import LiquidationStore
+          from crt_radar.liquidation_collector import PersistentLiquidationCollector
           from crt_radar.daily_quantitative_report import build_same_event_report, render_markdown
           from crt_radar import btc_etf_intake
           from crt_radar.btc_tactical_forecast import content_hash
@@ -66,9 +71,44 @@ jobs:
           except (OSError, ValueError, IssuerAnnouncementError) as exc:
               backfill = {"state":"BLOCKED", "reason":str(exc)}
           (root/"issuer-backfill.json").write_text(json.dumps(backfill, ensure_ascii=False), encoding="utf-8")
+          # This runner has no persistent 24h store. Probe the approved stream
+          # once, and only if reachable exercise the existing writer/reader.
+          # A short capture cannot qualify 1h/24h metrics; never fill missing
+          # coverage, copy a stale snapshot or start a production collector.
+          probe = probe_liquidation_stream(registry.by_input_family("LIQUIDATION_CONNECTIVITY_PROBE"),
+                                          observation_seconds=2, max_attempts=1)
+          liquidation_payload = None
+          liquidation_capture = {"state":"BLOCKED", "scope":"BOUNDED_PUBLIC_DIAGNOSTIC",
+                                 "persistent_runtime_state":"NOT_RUN", "probe_status":probe.status,
+                                 "probe_error":probe.error, "probe_attempts":probe.attempts,
+                                 "snapshot_state":"NOT_RUN", "metric_authority":"NONE"}
+          if probe.status == "PROBE_ONLY":
+              try:
+                  store = LiquidationStore(root/"liquidation-runtime")
+                  snapshot_path = root/"liquidation-snapshot.json"
+                  collector = PersistentLiquidationCollector(registry, store, snapshot_path=snapshot_path)
+                  collector.run_forever(max_runtime_s=12, open_timeout_s=5,
+                                        base_backoff_s=15, max_backoff_s=15)
+                  liquidation_payload = _load_liquidation_snapshot(snapshot_path)
+                  if liquidation_payload is None:
+                      raise ValueError("collector snapshot unreadable")
+                  if liquidation_payload["quality_state"] != "BLOCKED":
+                      raise ValueError("short diagnostic unexpectedly meets full coverage")
+                  liquidation_capture.update(snapshot_state="CAPTURED_BLOCKED",
+                      snapshot_hash=liquidation_payload["snapshot_hash"],
+                      coverage_ratio=liquidation_payload["coverage_ratio"],
+                      blocked_reasons=liquidation_payload["blocked_reasons"])
+              except (OSError, ValueError, TypeError, KeyError) as exc:
+                  liquidation_payload = None
+                  liquidation_capture.update(snapshot_state="BLOCKED", reason=type(exc).__name__+":"+str(exc)[:180])
+          else:
+              liquidation_capture.update(reason="APPROVED_STREAM_PROBE_BLOCKED")
+          (root/"liquidation-capture.json").write_text(json.dumps(liquidation_capture, ensure_ascii=False), encoding="utf-8")
           pack = run_daily_evidence(registry, observation_db=root/"isolated.db",
                                     source_gate_capture=receipt, btc_etf_archive=etf_archive,
-                                    issuer_ct_archive=issuer_archive, issuer_event_ledger=ledger)
+                                    issuer_ct_archive=issuer_archive, issuer_event_ledger=ledger,
+                                    liquidation_aggregate_payload=liquidation_payload,
+                                    probe_fetcher=lambda spec: probe)
           assert "issuer_policy_history_research" in pack
           history = pack["issuer_policy_history_research"]
           print(json.dumps({"issuer_backfill_receipt":backfill,
@@ -118,6 +158,20 @@ jobs:
                     "formal_authority":"NONE", "capital_authority":"USER_ONLY"}
           from crt_radar.diluted_equity_mnav import current_mnav_receipts
           result["issuer_capture"] = issuer_capture
+          from crt_radar.gpt_handoff import _bridge_market_context
+          bridge = _bridge_market_context(pack)
+          assert bridge["layers"].get("L4") == pack["layers"].get("L4")
+          result["liquidation_capture"] = liquidation_capture
+          result["liquidation_gate"] = [row for row in receipt["evidence"]
+              if row["input_family"] in ("LIQUIDATION_CONNECTIVITY_PROBE","LIQUIDATION_AGGREGATES")]
+          result["liquidation_bridge_projection"] = {"state":"LOCAL_PROJECTION_ONLY",
+              "same_l4":True, "L4":bridge["layers"].get("L4"),
+              "pack_state":bridge["pack_state"], "transport":"NOT_RUN"}
+          assert "LIQUIDATION_AGGREGATES" not in receipt["parsed"]
+          if liquidation_payload is not None:
+              from crt_radar.source_registry import canonical_json_bytes, sha256_hex
+              agg = next(row for row in result["liquidation_gate"] if row["input_family"]=="LIQUIDATION_AGGREGATES")
+              assert agg["payload_hash"] == sha256_hex(canonical_json_bytes(liquidation_payload))
           shares_debug = json.loads((issuer_archive/"shares-capture-index.json").read_text())
           result["shares_capture"] = {"state": shares_debug.get("state"), "reason": shares_debug.get("reason"), "errors": shares_debug.get("errors"), "observations": len(shares_debug.get("observations", []))}
           result["current_mnav"] = list(current_mnav_receipts(pack))
@@ -153,6 +207,9 @@ jobs:
             radar/diagnostic/issuer/
             radar/diagnostic/issuer-events.jsonl
             radar/diagnostic/issuer-backfill.json
+            radar/diagnostic/liquidation-capture.json
+            radar/diagnostic/liquidation-snapshot.json
+            radar/diagnostic/liquidation-runtime/raw/
           if-no-files-found: error
           retention-days: 3
   official-rates-recovery:

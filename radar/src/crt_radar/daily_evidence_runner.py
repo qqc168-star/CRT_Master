@@ -34,7 +34,7 @@ from .dvol_regime_watch import (
 from .evidence_pack import build_evidence_pack
 from .gpt_handoff import run_gpt_handoff_gate
 from .intraday_reanalysis_runner import run_intraday_reanalysis
-from .liquidation_aggregator import SnapshotCorruption, load_verified_snapshot
+from .liquidation_aggregator import load_verified_snapshot
 from .maturity_tracker import record_maturity_attempt
 from .observation_store import ObservationStore, extract_observations
 from .plain_language_notice import build_plain_language_notice
@@ -877,11 +877,13 @@ def run_daily_evidence(
 
 
 def _load_liquidation_snapshot(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
+    """A broken handoff cannot abort independently usable market evidence."""
     try:
         return load_verified_snapshot(path)
-    except SnapshotCorruption:
+    except (OSError, ValueError, TypeError):
+        # Includes missing files, decode failures and SnapshotCorruption.
+        # No stale fallback or fabricated zero: the existing Source Gate
+        # blocks this input, while the daily runner continues other evidence.
         return None
 
 
