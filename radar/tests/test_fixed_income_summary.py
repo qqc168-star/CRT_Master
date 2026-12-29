@@ -376,6 +376,20 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertIsNone(result["income_goal"]["first_remittance_date_ms"])
         self.assertIsNone(result["income_goal"]["gap_usd"])
 
+    def test_confirmed_income_horizon_is_optional_and_never_inferred(self):
+        self.assertNotIn("strategic_holding_min_months", self.build()["income_goal"])
+        for months in (96, True, 0, -1, "96"):
+            with self.subTest(months=months):
+                self.inputs["income_goal"]["strategic_holding_min_months"] = months
+                seal(self.inputs["income_goal"])
+                goal = self.build()["income_goal"]
+                valid = type(months) is int and months > 0
+                self.assertEqual(goal["strategic_holding_min_months"], months if valid else None)
+                self.assertEqual(goal["strategic_holding_horizon_state"],
+                                 "USER_CONFIRMED" if valid else "BLOCKED_INVALID_HORIZON")
+        self.inputs["income_goal"]["strategic_holding_min_months"] = 48
+        self.assertIsNone(self.build()["income_goal"]["target_usd"])
+
     def test_confirmed_gross_goal_without_tax_and_unconfirmed_remittance(self):
         self.inputs.pop("tax")
         self.inputs["income_goal"]["basis"] = "GROSS"
@@ -596,6 +610,11 @@ class FixedIncomeTests(unittest.TestCase):
         daily.setUp()
         # Use fixture market clocks, same broker/statement clock and six-month period.
         shifted = deepcopy(self.inputs)
+        # A deliberately different synthetic policy must survive the same-event
+        # bridge, rather than falling back to the legacy profile's goal.
+        shifted["income_goal"].update(target_usd=1300,
+            first_remittance_date_ms=ms("2026-11-20"), strategic_holding_min_months=96)
+        seal(shifted["income_goal"])
         # Running at NOW avoids any fabricated rebinding; market inputs are stale.
         with tempfile.TemporaryDirectory() as td:
             pack = run_daily_evidence(daily.registry, observation_db=Path(td) / "obs.sqlite3", fetch_overrides=daily.overrides,
@@ -612,6 +631,12 @@ class FixedIncomeTests(unittest.TestCase):
             projection = c.build_projection(payload, source, at_ms=NOW)
             market = projection["market_context"]
             self.assertEqual(market["asset_strategy_delta"]["income_engine"]["summary_hash"], income["summary_hash"])
+            goal = market["asset_strategy_delta"]["income_engine"]["income_goal"]
+            self.assertEqual(goal["target_usd"], 1300)
+            self.assertEqual(goal["basis"], "NET")
+            self.assertEqual(goal["first_remittance_date_ms"], ms("2026-11-20"))
+            self.assertEqual(goal["strategic_holding_min_months"], 96)
+            self.assertEqual(goal["strategic_holding_horizon_state"], "USER_CONFIRMED")
             self.assertEqual(market["asset_strategy_delta"]["income_engine"]["totals"]["future_undeclared"]["state"], "ESTIMATE")
             self.assertEqual(source["governance"], c.LOCKS)
             self.assertNotIn("IBKR_ACCOUNT", json.dumps(projection))
