@@ -702,10 +702,15 @@ def build_evidence_pack(
         for event in (pack.get("issuer_announcement_wake") or {}).get("new_events", [])
         for fact in event.get("normalized_facts", [])
     )
+    archived_sats_schedules = []
+    if issuer_ct_archive is not None:
+        archived_sats_schedules = [
+            r for r in ((treasury_company_ct_inputs or {}).get("ASST", {}).get("source_binding") or {}).get("observations", [])
+            if r.get("claim") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"]
     capital_observed = ((private_context or {}).get("profile", {}).get("capital_reconciliation") or {}).get("broker_observed")
     if (assumption_watch_context is not None or fixed_income_inputs is not None
             or previous_income_policy_anchor is not None
-            or capital_observed is not None or income_facts_present or "qualified_equity_prices" in pack):
+            or capital_observed is not None or income_facts_present or archived_sats_schedules or "qualified_equity_prices" in pack):
         pack["asset_strategy_delta"] = build_asset_strategy_delta(
             btc_entry_gate=btc_entry_gate, assumption_watch=assumption_watch,
             private_context=private_context,
@@ -713,6 +718,7 @@ def build_evidence_pack(
             issuer_announcement_wake=pack.get("issuer_announcement_wake"),
             fixed_income_inputs=fixed_income_inputs, at_ms=generated_at,
             previous_income_policy_anchor=previous_income_policy_anchor,
+            archived_sats_schedules=archived_sats_schedules,
             qualified_equity_prices=pack.get("qualified_equity_prices"),
         )
     if btc_etf_archive is not None:

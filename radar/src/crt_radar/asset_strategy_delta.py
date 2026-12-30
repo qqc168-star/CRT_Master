@@ -315,7 +315,8 @@ def guard_income_policy(goal, previous_anchor, *, at_ms):
 
 def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake: Any = None,
                                inputs: Any = None, at_ms: int = 0,
-                               previous_income_policy_anchor: Any = None) -> dict[str, Any]:
+                               previous_income_policy_anchor: Any = None,
+                               archived_sats_schedules: Any = None) -> dict[str, Any]:
     """Extend the existing income engine; independent of BTC research or trades.
 
     Inputs are read-only, source-bound records, never synthesized from legacy
@@ -327,6 +328,27 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
     broker = validate_broker_observation((profile.get("capital_reconciliation") or {}).get("broker_observed"), at_ms=at_ms)
     observation = broker.get("observation") if broker["state"] == "AVAILABLE" else None
     terms = _official_terms([issuer_announcement_wake, inputs.get("issuer_announcement_wake")], at_ms=at_ms)
+    # This input comes from the existing archive reader after SEC identity,
+    # raw bytes and local visibility checks. Never promote a historical wake
+    # or a supplied normalized CT object to this archive path.
+    for item in archived_sats_schedules or []:
+        if not isinstance(item, dict) or item.get("claim") != "SATS_DECLARED_DISTRIBUTION_SCHEDULE" or item.get("issuer_id") != "CIK-0001920406":
+            continue
+        disclosed, retrieved = item.get("disclosure_time"), item.get("retrieval_time")
+        evidence = item.get("source_evidence") or {}
+        value = item.get("reported_schedule")
+        digest = evidence.get("raw_sha256")
+        if (type(disclosed) is not int or type(retrieved) is not int
+                or not 0 < disclosed <= retrieved <= at_ms
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not isinstance(value, dict) or value.get("entitlement_state") != "NOT_VERIFIED"
+                or value.get("cash_receipt_state") != "NOT_VERIFIED"):
+            continue
+        terms["SATS"].append({"reported_schedule": deepcopy(value),
+            "source_ref": {"source_id": "STRIVE_OFFICIAL_CAPITAL_DISCLOSURE",
+                "document_id": item["observation_id"], "evidence_hash": digest,
+                "source_as_of_ms": disclosed, "retrieved_at_ms": retrieved},
+            "announcement_at_ms": disclosed})
     statement = inputs.get("broker_statement")
     statement_ok = (observation is not None and _content_valid(statement, source="IBKR_STATEMENT", at_ms=at_ms, period=period)
                     and statement.get("observation_hash") == observation["observation_hash"]
@@ -377,13 +399,17 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                  "annual_gross_per_share_usd": _money(_amount(latest[0]["stated_amount_usd"]) * _amount(latest[0]["annual_rate"]))}
                 if latest and len({(t["annual_rate"], t["stated_amount_usd"]) for t in latest}) == 1
                 else {"qualification": "BLOCKED", "reason": "SATS_OFFERING_TERMS_MISSING_OR_CONFLICTING"})
-            schedules = [t for t in terms[asset] if "reported_schedule" in t]
+            schedules = {}
+            for term in terms[asset]:
+                if "reported_schedule" in term:
+                    digest = term["source_ref"]["evidence_hash"]
+                    schedules.setdefault(digest, deepcopy(term))
             if schedules:
                 # Preserve individual dated declarations without summing
                 # potentially superseded or overlapping announcements.
                 row["declared_distribution_schedules"] = {
                     "state": "REPORTED_DECLARATIONS_NOT_ENTITLEMENTS",
-                    "items": deepcopy(schedules), "aggregation": "NOT_PERFORMED",
+                    "items": list(schedules.values()), "aggregation": "NOT_PERFORMED",
                     "spendable_cash_usd": None}
             row["allocation_authority"] = "NOT_APPROVED"
         tax_rate = _tax_rate(inputs, asset, period, at_ms)
@@ -583,6 +609,7 @@ def build_asset_strategy_delta(
     issuer_announcement_wake: dict[str, Any] | None = None,
     fixed_income_inputs: dict[str, Any] | None = None,
     previous_income_policy_anchor: Any = None,
+    archived_sats_schedules: Any = None,
     qualified_equity_prices: dict[str, Any] | None = None,
     at_ms: int = 0,
 ) -> dict[str, Any]:
@@ -620,7 +647,8 @@ def build_asset_strategy_delta(
 
     income = build_fixed_income_summary(private_context=private_context, issuer_announcement_wake=issuer_announcement_wake,
                                         inputs=fixed_income_inputs, at_ms=at_ms,
-                                        previous_income_policy_anchor=previous_income_policy_anchor)
+                                        previous_income_policy_anchor=previous_income_policy_anchor,
+                                        archived_sats_schedules=archived_sats_schedules)
 
     strc_delta = "BLOCKED_INCOME_PROFILE"
     sata_delta = "BLOCKED_INCOME_PROFILE"
