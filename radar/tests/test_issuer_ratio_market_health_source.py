@@ -205,7 +205,7 @@ class ArchivedCapitalFactsTests(unittest.TestCase):
         from crt_radar.asset_strategy_delta import build_fixed_income_summary
         from crt_radar.daily_evidence_runner import run_daily_evidence
         from tests.test_daily_evidence_runner import DailyEvidenceRunnerTests
-        from crt_radar.gpt_handoff import build_full_decision_bridge_payload, run_gpt_handoff_gate
+        from crt_radar.gpt_handoff import _bridge_market_context, build_full_decision_bridge_payload, run_gpt_handoff_gate
         from crt_radar.plain_language_notice import build_plain_language_notice
         text = ("0001920406 Strive, Inc. Cash Dividend Declaration on SATS "
                 "The board of directors declared daily cash dividends per share of SATS "
@@ -235,8 +235,12 @@ class ArchivedCapitalFactsTests(unittest.TestCase):
         self.assertEqual(row["current_terms"]["state"], "BLOCKED")
         handoff = run_gpt_handoff_gate(pack, build_plain_language_notice(pack),
             ledger_path=self.root / "handoff.jsonl", full_decision=True)
-        payload = build_full_decision_bridge_payload(pack, handoff)
-        sats = payload["market_context"]["asset_strategy_delta"]["income_engine"]["assets"]["SATS"]
+        # A retained announcement is not a new wake. Preserve the delivery
+        # guard, and check the actual market projection independently.
+        self.assertEqual(handoff["state"], "NO_HANDOFF")
+        with self.assertRaisesRegex(ValueError, "GPT_HANDOFF_READY"):
+            build_full_decision_bridge_payload(pack, handoff)
+        sats = _bridge_market_context(pack)["asset_strategy_delta"]["income_engine"]["assets"]["SATS"]
         self.assertEqual(sats, row)
         before = self.inputs(now=item["retrieved_at_ms"] - 1)["ASST"]
         self.assertFalse(any(r.get("claim") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"
