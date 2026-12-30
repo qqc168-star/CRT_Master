@@ -30,6 +30,29 @@ def reseal(value):
 
 
 class FourAssetDailyPricesTests(unittest.TestCase):
+    def test_five_asset_contract_is_separate_and_sats_identity_isolated(self):
+        from crt_radar.ibkr_market_health_sources import (
+            FIVE_ASSETS, FIVE_DAILY_SCHEMA, build_five_asset_daily_proof,
+            validate_five_asset_daily_proof)
+        original = proof()
+        capture = {a: deepcopy(original["assets"]["MSTR"]["bars"]) for a in FIVE_ASSETS}
+        source = build_five_asset_daily_proof(capture,
+            observed_at_ms=original["observed_at_ms"], request_started_at_ms=original["request_started_at_ms"])
+        at = source["observed_at_ms"]
+        self.assertEqual(source["schema_version"], FIVE_DAILY_SCHEMA)
+        qualified = validate_five_asset_daily_proof(source, at_ms=at)
+        self.assertEqual(qualified["state"], "VALID")
+        self.assertEqual(set(qualified["assets"]), set(FIVE_ASSETS))
+        self.assertEqual(qualified["assets"]["SATS"]["requested_contract"]["con_id"], 935942856)
+        self.assertEqual(validate_four_asset_daily_proof(source, at_ms=at)["state"], "BLOCKED")
+        self.assertEqual(validate_five_asset_daily_proof(original, at_ms=at)["state"], "BLOCKED")
+        self.assertEqual(validate_four_asset_daily_proof(original, at_ms=at)["state"], "VALID")
+        source["request_contract"]["sats_contract"]["con_id"] = 389049452
+        invalid = validate_five_asset_daily_proof(reseal(source), at_ms=at)
+        self.assertEqual(invalid["state"], "PARTIAL")
+        self.assertEqual(invalid["assets"]["SATS"]["reason"], "SATS_CONTRACT_IDENTITY_MISMATCH")
+        self.assertTrue(all(invalid["assets"][a]["state"] == "VALID" for a in FOUR_ASSETS))
+
     def test_four_independent_completed_closes_with_provenance_and_immutable_source(self):
         source = proof()
         before = deepcopy(source)
