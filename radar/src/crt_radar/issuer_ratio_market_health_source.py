@@ -1452,6 +1452,17 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 accepted_at_ms=disclosed, retrieved_at_ms=retrieved)
             for fact in sats["issuer_facts"]["items"]:
                 terms = fact["value"]
+                if fact["fact_type"] == "SATS_DECLARED_DISTRIBUTION_SCHEDULE":
+                    # Already passed the original SEC identity, byte hash and
+                    # local visibility checks above. Not a financing event.
+                    out["source_binding"]["observations"].append(dict(
+                        **meta(disclosed, "STRIVE_SATS_DECLARED_DISTRIBUTION_SCHEDULE"),
+                        claim="SATS_DECLARED_DISTRIBUTION_SCHEDULE",
+                        observation_id=accession + (":" + primary if parent else "") + ":SATS-DIVIDENDS",
+                        active_for_calculation=False, reported_schedule=terms))
+                    continue
+                if fact["fact_type"] != "SATS_OFFERING_TERMS":
+                    continue
                 if parent_evidence and terms["offering_stage"] == "SETTLED":
                     parent_terms = build_strive_capital_reflexivity_input(parent_raw, mode="SATS_TERMS",
                         issuer_id=ISSUERS[asset], document_id=accession,

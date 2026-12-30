@@ -201,6 +201,55 @@ class ArchivedCapitalFactsTests(unittest.TestCase):
         self.assertEqual(row["source_evidence"]["effective_date"], "2026-10-04")
         self.assertNotIn("cash_unrestricted", row)
 
+    def test_sats_archive_schedule_is_not_funding_and_survives_no_new_wake(self):
+        from crt_radar.asset_strategy_delta import build_fixed_income_summary
+        from crt_radar.daily_evidence_runner import run_daily_evidence
+        from tests.test_daily_evidence_runner import DailyEvidenceRunnerTests
+        from crt_radar.gpt_handoff import _bridge_market_context, build_full_decision_bridge_payload, run_gpt_handoff_gate
+        from crt_radar.plain_language_notice import build_plain_language_notice
+        text = ("0001920406 Strive, Inc. Cash Dividend Declaration on SATS "
+                "The board of directors declared daily cash dividends per share of SATS "
+                "for each business day for the period from January 1, 2027 to and including January 5, 2027 "
+                "(2 business days, or $0.1250 per share in the aggregate), "
+                "which represents a per annum dividend rate of 15.00% on SATS. "
+                "Record date Payment date Dividend December 31, 2026 January 4, 2027 $ 0.0625 "
+                "January 4, 2027 January 5, 2027 $ 0.0625 ROC Dividend Guidance")
+        item = self.add("ASST", text)
+        data = self.inputs()["ASST"]
+        self.assertFalse(data.get("preferred_funding_events"))
+        rows = [r for r in data["source_binding"]["observations"]
+                if r.get("claim") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["reported_schedule"]["declared_gross_per_share_usd"], "0.1250")
+        self.assertFalse(rows[0]["active_for_calculation"])
+        self.assertEqual(rows[0]["source_evidence"]["raw_sha256"], item["raw_sha256"])
+        daily = DailyEvidenceRunnerTests()
+        daily.setUp()
+        pack = run_daily_evidence(daily.registry, observation_db=self.root / "obs.sqlite",
+            fetch_overrides=daily.overrides, probe_fetcher=lambda _: daily.overrides[daily.probe.source_id],
+            issuer_ct_archive=self.root, now_ms=self.NOW, generated_at_ms=self.NOW)
+        row = pack["asset_strategy_delta"]["income_engine"]["assets"]["SATS"]
+        self.assertEqual(row["declared_distribution_schedules"]["items"][0]["reported_schedule"]["payment_count"], 2)
+        self.assertIsNone(row["declared_distribution_schedules"]["spendable_cash_usd"])
+        self.assertIsNone(row["credited"]["net_usd"])
+        self.assertEqual(row["current_terms"]["state"], "BLOCKED")
+        handoff = run_gpt_handoff_gate(pack, build_plain_language_notice(pack),
+            ledger_path=self.root / "handoff.jsonl", full_decision=True)
+        # A retained announcement is not a new wake. Preserve the delivery
+        # guard, and check the actual market projection independently.
+        self.assertEqual(handoff["state"], "NO_HANDOFF")
+        with self.assertRaisesRegex(ValueError, "GPT_HANDOFF_READY"):
+            build_full_decision_bridge_payload(pack, handoff)
+        sats = _bridge_market_context(pack)["asset_strategy_delta"]["income_engine"]["assets"]["SATS"]
+        self.assertEqual(sats, row)
+        before = self.inputs(now=item["retrieved_at_ms"] - 1)["ASST"]
+        self.assertFalse(any(r.get("claim") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"
+                            for r in before["source_binding"]["observations"]))
+        item["raw_sha256"] = "0" * 64
+        broken = self.inputs()["ASST"]
+        self.assertFalse(any(r.get("claim") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"
+                            for r in broken["source_binding"]["observations"]))
+
     def test_sats_priced_terms_flow_through_cik_and_hash_verified_ct_archive(self):
         from test_strive_capital_fact_adapter import SATS_TERMS
         self.add("ASST", "0001920406 " + SATS_TERMS)

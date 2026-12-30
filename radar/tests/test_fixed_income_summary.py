@@ -128,6 +128,51 @@ class FixedIncomeTests(unittest.TestCase):
         self.inputs["income_capital_scenario"] = scenario
         self.assertEqual(self.build()["income_capital_competition"], r)
 
+    def test_sats_declared_schedule_does_not_become_current_terms_or_cash(self):
+        text = ("Strive, Inc. Cash Dividend Declaration on SATS "
+                "The board of directors declared daily cash dividends per share of SATS "
+                "for each business day for the period from January 1, 2027 to and including January 5, 2027 "
+                "(2 business days, or $0.1250 per share in the aggregate), "
+                "which represents a per annum dividend rate of 15.00% on SATS. "
+                "Record date Payment date Dividend December 31, 2026 January 4, 2027 $ 0.0625 "
+                "January 4, 2027 January 5, 2027 $ 0.0625 ROC Dividend Guidance")
+        event = official_event("SATA", document="synthetic-sats-declaration")
+        event["document_evidence_hash"] = sha256(text.encode()).hexdigest()
+        event["normalized_facts"] = _normalized_official_facts(event, text.encode(), observed_at_ms=NOW)
+        event["event_hash"] = _hash({k: v for k, v in event.items() if k != "event_hash"})
+        result = build_fixed_income_summary(private_context=None, issuer_announcement_wake=wake(event), at_ms=NOW)
+        row = result["assets"]["SATS"]
+        schedules = row["declared_distribution_schedules"]
+        self.assertEqual(schedules["items"][0]["reported_schedule"]["payment_count"], 2)
+        self.assertIsNone(schedules["spendable_cash_usd"])
+        self.assertEqual(row["current_terms"]["state"], "BLOCKED")
+        self.assertIsNone(row["credited"]["net_usd"])
+        self.assertIsNone(row["receivable"]["gross_usd"])
+        self.assertIsNone(row["future_undeclared"]["gross_usd"])
+
+    def test_sats_only_official_event_enters_pack_without_broker_or_income_inputs(self):
+        from test_strive_capital_fact_adapter import SATS_TERMS
+        from tests.test_daily_evidence_runner import DailyEvidenceRunnerTests
+        from crt_radar.daily_evidence_runner import run_daily_evidence
+        event = official_event("SATA", document="synthetic-sats-only")
+        event["document_evidence_hash"] = sha256(SATS_TERMS.encode()).hexdigest()
+        event["normalized_facts"] = _normalized_official_facts(event, SATS_TERMS.encode(), observed_at_ms=NOW)
+        event["event_hash"] = _hash({k: v for k, v in event.items() if k != "event_hash"})
+        self.assertEqual({f["security_id"] for f in event["normalized_facts"]}, {"SATS"})
+        daily = DailyEvidenceRunnerTests()
+        daily.setUp()
+        with tempfile.TemporaryDirectory() as td:
+            pack = run_daily_evidence(daily.registry, observation_db=Path(td) / "obs.sqlite3",
+                fetch_overrides=daily.overrides, probe_fetcher=lambda _: daily.overrides[daily.probe.source_id],
+                now_ms=NOW, generated_at_ms=NOW, issuer_announcement_wake=wake(event))
+            row = pack["asset_strategy_delta"]["assets"]["SATS"]
+            self.assertEqual(row["role"], "INCOME_ENGINE")
+            self.assertEqual(row["quantitative"]["reported_offering_terms"]["qualification"], "RESEARCH_ONLY")
+            self.assertEqual(row["quantitative"]["current_terms"]["state"], "BLOCKED")
+            self.assertIsNone(row["quantitative"]["shares"])
+            self.assertIsNone(row["quantitative"]["credited"]["net_usd"])
+            self.assertEqual(row["quantitative"]["allocation_authority"], "NOT_APPROVED")
+
     def test_sats_holding_and_offering_terms_do_not_disappear_or_become_current_cash(self):
         from test_strive_capital_fact_adapter import SATS_TERMS
         broker = self.private["profile"]["capital_reconciliation"]["broker_observed"]
@@ -155,7 +200,11 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertIn("SATS", out["totals"]["future_undeclared"]["missing_assets"])
         result = build_asset_strategy_delta(btc_entry_gate=None, assumption_watch=None,
             private_context=self.private, fixed_income_inputs=self.inputs, at_ms=NOW)
-        self.assertEqual(result["assets"]["SATS"]["role"], "INCOME_RESEARCH_CANDIDATE")
+        self.assertEqual(result["assets"]["SATS"]["role"], "INCOME_ENGINE")
+        self.assertEqual(result["assets"]["SATS"]["decision_support"], "READY_FOR_ANALYST")
+        self.assertEqual(result["assets"]["SATS"]["quantitative"]["current_terms"]["state"], "BLOCKED")
+        self.assertEqual(result["assets"]["SATS"]["quantitative"]["allocation_authority"], "NOT_APPROVED")
+        self.assertIsNone(result["assets"]["SATS"]["quantitative"]["credited"]["net_usd"])
         self.assertEqual(result["action_output"], "NONE")
 
     def test_dual_current_terms_and_estimates_do_not_qualify_self_signed_ledger(self):
@@ -371,6 +420,51 @@ class FixedIncomeTests(unittest.TestCase):
         self.assertIsNone(result["income_goal"]["target_usd"])
         self.assertIsNone(result["income_goal"]["first_remittance_date_ms"])
         self.assertIsNone(result["income_goal"]["gap_usd"])
+
+    def test_confirmed_income_horizon_is_optional_and_never_inferred(self):
+        self.assertNotIn("strategic_holding_min_months", self.build()["income_goal"])
+        for months in (96, True, 0, -1, "96"):
+            with self.subTest(months=months):
+                self.inputs["income_goal"]["strategic_holding_min_months"] = months
+                seal(self.inputs["income_goal"])
+                goal = self.build()["income_goal"]
+                valid = type(months) is int and months > 0
+                self.assertEqual(goal["strategic_holding_min_months"], months if valid else None)
+                self.assertEqual(goal["strategic_holding_horizon_state"],
+                                 "USER_CONFIRMED" if valid else "BLOCKED_INVALID_HORIZON")
+        self.inputs["income_goal"]["strategic_holding_min_months"] = 48
+        self.assertIsNone(self.build()["income_goal"]["target_usd"])
+
+    def test_payment_reserve_and_past_due_date_are_not_payment_receipts(self):
+        goal = self.inputs["income_goal"]
+        goal.update(first_remittance_date_ms=NOW - 1000, payment_cash_reserve_usd=250)
+        seal(goal)
+        result = self.build()["income_goal"]
+        self.assertEqual(result["first_remittance_date_ms"], NOW - 1000)
+        self.assertEqual(result["first_remittance_state"], "PAST_DATE_PAYMENT_UNVERIFIED")
+        self.assertEqual(result["payment_cash_reserve_usd"], 250)
+        self.assertEqual(result["payment_cash_reserve_state"], "USER_CONFIRMED")
+        self.assertNotEqual(result["target_usd"], result["payment_cash_reserve_usd"])
+        for invalid in (True, -1, None, "NaN"):
+            goal["payment_cash_reserve_usd"] = invalid
+            seal(goal)
+            result = self.build()["income_goal"]
+            self.assertIsNone(result["payment_cash_reserve_usd"])
+            self.assertEqual(result["payment_cash_reserve_state"], "BLOCKED_INVALID_RESERVE")
+
+    def test_invalid_new_policy_does_not_restore_legacy_reserve_path(self):
+        from crt_radar.capital_decision_closure import income_payment_reserve_blocker
+        goal = self.inputs["income_goal"]
+        goal.update(strategic_holding_min_months=96, payment_cash_reserve_usd=50)
+        seal(goal)
+        goal["valid_until_ms"] = NOW
+        seal(goal)
+        result = self.build()["income_goal"]
+        self.assertIsNone(result["target_usd"])
+        self.assertIsNone(result["payment_cash_reserve_usd"])
+        self.assertEqual(result["payment_cash_reserve_state"], "UNCONFIRMED_OR_INVALID_POLICY_PROOF")
+        self.assertEqual(income_payment_reserve_blocker(result, None),
+                         "PAYMENT_CASH_RESERVE_UNCONFIRMED")
 
     def test_confirmed_gross_goal_without_tax_and_unconfirmed_remittance(self):
         self.inputs.pop("tax")
@@ -592,6 +686,12 @@ class FixedIncomeTests(unittest.TestCase):
         daily.setUp()
         # Use fixture market clocks, same broker/statement clock and six-month period.
         shifted = deepcopy(self.inputs)
+        # A deliberately different synthetic policy must survive the same-event
+        # bridge, rather than falling back to the legacy profile's goal.
+        shifted["income_goal"].update(target_usd=1300,
+            first_remittance_date_ms=ms("2026-11-20"), strategic_holding_min_months=96,
+            payment_cash_reserve_usd=0)
+        seal(shifted["income_goal"])
         # Running at NOW avoids any fabricated rebinding; market inputs are stale.
         with tempfile.TemporaryDirectory() as td:
             pack = run_daily_evidence(daily.registry, observation_db=Path(td) / "obs.sqlite3", fetch_overrides=daily.overrides,
@@ -608,6 +708,14 @@ class FixedIncomeTests(unittest.TestCase):
             projection = c.build_projection(payload, source, at_ms=NOW)
             market = projection["market_context"]
             self.assertEqual(market["asset_strategy_delta"]["income_engine"]["summary_hash"], income["summary_hash"])
+            goal = market["asset_strategy_delta"]["income_engine"]["income_goal"]
+            self.assertEqual(goal["target_usd"], 1300)
+            self.assertEqual(goal["basis"], "NET")
+            self.assertEqual(goal["first_remittance_date_ms"], ms("2026-11-20"))
+            self.assertEqual(goal["strategic_holding_min_months"], 96)
+            self.assertEqual(goal["strategic_holding_horizon_state"], "USER_CONFIRMED")
+            self.assertEqual(goal["payment_cash_reserve_usd"], 0)
+            self.assertEqual(goal["payment_cash_reserve_state"], "USER_CONFIRMED")
             self.assertEqual(market["asset_strategy_delta"]["income_engine"]["totals"]["future_undeclared"]["state"], "ESTIMATE")
             self.assertEqual(source["governance"], c.LOCKS)
             self.assertNotIn("IBKR_ACCOUNT", json.dumps(projection))

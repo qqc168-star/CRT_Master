@@ -140,6 +140,25 @@ def _official_terms(wakes: list[Any], *, at_ms: int) -> dict[str, list[dict[str,
                                     "source_ref": deepcopy(ref), "announcement_at_ms": ref["source_as_of_ms"]})
                         except (ValueError, KeyError, TypeError, OverflowError):
                             pass
+                # Issuer-declared schedule is neither a current rate proof nor
+                # evidence of the holder's entitlement or actual cash receipt.
+                if (event["issuer_id"] == "STRIVE_INC"
+                        and fact.get("issuer_id") == "CIK-0001920406"
+                        and fact.get("security_id") == "SATS"
+                        and fact.get("fact_type") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"
+                        and fact.get("quality_state") == "VALID_REPORTED"
+                        and isinstance(ref, dict) and isinstance(value, dict)
+                        and ref.get("source_id") == "STRIVE_OFFICIAL_CAPITAL_DISCLOSURE"
+                        and ref.get("evidence_hash") == event.get("document_evidence_hash")
+                        and type(ref.get("source_as_of_ms")) is int
+                        and 0 < ref["source_as_of_ms"] <= at_ms
+                        and value.get("entitlement_state") == "NOT_VERIFIED"
+                        and value.get("cash_receipt_state") == "NOT_VERIFIED"):
+                    key = ("SATS_DECLARED_SCHEDULE", ref.get("document_id"), ref.get("evidence_hash"))
+                    if key not in seen:
+                        seen.add(key)
+                        terms["SATS"].append({"reported_schedule": deepcopy(value),
+                            "source_ref": deepcopy(ref), "announcement_at_ms": ref["source_as_of_ms"]})
                 for asset, (event_issuer, issuer, security, source) in _ISSUERS.items():
                     ref = fact.get("source_ref") or {}
                     metadata = fact.get("distribution_terms") or {}
@@ -235,8 +254,70 @@ def income_capital_competition(*, initial_usd, terminal_btc_price_usd, initial_b
         return {**blocked, "reason": str(exc)}
 
 
+def income_policy_anchor(goal):
+    """Identity of confirmed policy values, independent of a refreshed proof."""
+    if not isinstance(goal, dict):
+        return None
+    source = goal.get("source")
+    clock = source.get("source_as_of_ms") if isinstance(source, dict) else None
+    if (type(clock) is not int or clock <= 0
+            or goal.get("strategic_holding_horizon_state") != "USER_CONFIRMED"
+            or goal.get("payment_cash_reserve_state") != "USER_CONFIRMED"
+            or goal.get("basis") != "NET"
+            or type(goal.get("strategic_holding_min_months")) is not int
+            or goal["strategic_holding_min_months"] <= 0
+            or type(goal.get("first_remittance_date_ms")) is not int
+            or goal["first_remittance_date_ms"] <= 0):
+        return None
+    try:
+        target = _amount(goal.get("target_usd"))
+        reserve = _amount(goal.get("payment_cash_reserve_usd"))
+        if target <= 0:
+            return None
+        values = {"target_usd": str(target.normalize()), "basis": "NET",
+                  "first_remittance_date_ms": goal["first_remittance_date_ms"],
+                  "strategic_holding_min_months": goal["strategic_holding_min_months"],
+                  "payment_cash_reserve_usd": str(reserve.normalize())}
+        return {"confirmed_at_ms": clock, "policy_value_hash": _hash(values)}
+    except (ValueError, TypeError, InvalidOperation):
+        return None
+
+
+def guard_income_policy(goal, previous_anchor, *, at_ms):
+    """Carry prior policy identity across gaps, never its spendable amounts."""
+    current = income_policy_anchor(goal)
+    prior = previous_anchor
+    reason = None
+    if prior is not None:
+        if (not isinstance(prior, dict) or set(prior) != {"confirmed_at_ms", "policy_value_hash"}
+                or type(prior.get("confirmed_at_ms")) is not int
+                or not 0 < prior["confirmed_at_ms"] <= at_ms
+                or not isinstance(prior.get("policy_value_hash"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", prior["policy_value_hash"]) is None):
+            reason = "PREVIOUS_INCOME_POLICY_ANCHOR_INVALID"
+            prior = {"confirmed_at_ms": None, "policy_value_hash": None}
+        elif current is None:
+            reason = "CURRENT_INCOME_PAYMENT_POLICY_REQUIRED"
+        elif current["confirmed_at_ms"] < prior["confirmed_at_ms"]:
+            reason = "INCOME_POLICY_VERSION_ROLLBACK"
+        elif (current["confirmed_at_ms"] == prior["confirmed_at_ms"]
+                and current["policy_value_hash"] != prior["policy_value_hash"]):
+            reason = "INCOME_POLICY_CONFIRMATION_CONFLICT"
+    if reason is not None:
+        return {"state": "BLOCKED", "reason": reason, "target_usd": None,
+                "gap_usd": None, "coverage_ratio": None, "first_remittance_date_ms": None,
+                "payment_cash_reserve_usd": None, "payment_cash_reserve_state": reason,
+                "policy_anchor": deepcopy(prior)}
+    if current is not None:
+        goal["policy_anchor"] = current
+    return goal
+
+
 def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake: Any = None,
-                               inputs: Any = None, at_ms: int = 0) -> dict[str, Any]:
+                               inputs: Any = None, at_ms: int = 0,
+                               previous_income_policy_anchor: Any = None,
+                               archived_sats_schedules: Any = None,
+                               include_sats: bool = False) -> dict[str, Any]:
     """Extend the existing income engine; independent of BTC research or trades.
 
     Inputs are read-only, source-bound records, never synthesized from legacy
@@ -248,6 +329,27 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
     broker = validate_broker_observation((profile.get("capital_reconciliation") or {}).get("broker_observed"), at_ms=at_ms)
     observation = broker.get("observation") if broker["state"] == "AVAILABLE" else None
     terms = _official_terms([issuer_announcement_wake, inputs.get("issuer_announcement_wake")], at_ms=at_ms)
+    # This input comes from the existing archive reader after SEC identity,
+    # raw bytes and local visibility checks. Never promote a historical wake
+    # or a supplied normalized CT object to this archive path.
+    for item in archived_sats_schedules or []:
+        if not isinstance(item, dict) or item.get("claim") != "SATS_DECLARED_DISTRIBUTION_SCHEDULE" or item.get("issuer_id") != "CIK-0001920406":
+            continue
+        disclosed, retrieved = item.get("disclosure_time"), item.get("retrieval_time")
+        evidence = item.get("source_evidence") or {}
+        value = item.get("reported_schedule")
+        digest = evidence.get("raw_sha256")
+        if (type(disclosed) is not int or type(retrieved) is not int
+                or not 0 < disclosed <= retrieved <= at_ms
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not isinstance(value, dict) or value.get("entitlement_state") != "NOT_VERIFIED"
+                or value.get("cash_receipt_state") != "NOT_VERIFIED"):
+            continue
+        terms["SATS"].append({"reported_schedule": deepcopy(value),
+            "source_ref": {"source_id": "STRIVE_OFFICIAL_CAPITAL_DISCLOSURE",
+                "document_id": item["observation_id"], "evidence_hash": digest,
+                "source_as_of_ms": disclosed, "retrieved_at_ms": retrieved},
+            "announcement_at_ms": disclosed})
     statement = inputs.get("broker_statement")
     statement_ok = (observation is not None and _content_valid(statement, source="IBKR_STATEMENT", at_ms=at_ms, period=period)
                     and statement.get("observation_hash") == observation["observation_hash"]
@@ -267,7 +369,7 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
     # SATS is included when the broker actually holds it or this run has
     # offering/ledger evidence. Preserve the historical dual-only shape when
     # neither is present; do not invent a SATS allocation mandate.
-    has_sats = bool(terms["SATS"] or
+    has_sats = bool(include_sats or terms["SATS"] or
         (observation and any(r["asset"] == "SATS" and r["quantity"] != 0 for r in observation["holdings"]))
         or (statement_ok and any(isinstance(r, dict) and r.get("asset") == "SATS"
                     for r in statement["transactions"] + (statement.get("entitlements")
@@ -290,7 +392,7 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                "receivable": _component("EX_DATE_ENTITLEMENT_UNQUALIFIED"),
                "future_undeclared": _component("FORECAST_INPUTS_UNQUALIFIED")}
         if asset == "SATS":
-            reported = terms[asset]
+            reported = [t for t in terms[asset] if t.get("reported_offering_only") is True]
             latest = [t for t in reported if t["announcement_at_ms"] == max(
                 (x["announcement_at_ms"] for x in reported), default=0)]
             row["reported_offering_terms"] = (
@@ -298,6 +400,18 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                  "annual_gross_per_share_usd": _money(_amount(latest[0]["stated_amount_usd"]) * _amount(latest[0]["annual_rate"]))}
                 if latest and len({(t["annual_rate"], t["stated_amount_usd"]) for t in latest}) == 1
                 else {"qualification": "BLOCKED", "reason": "SATS_OFFERING_TERMS_MISSING_OR_CONFLICTING"})
+            schedules = {}
+            for term in terms[asset]:
+                if "reported_schedule" in term:
+                    digest = term["source_ref"]["evidence_hash"]
+                    schedules.setdefault(digest, deepcopy(term))
+            if schedules:
+                # Preserve individual dated declarations without summing
+                # potentially superseded or overlapping announcements.
+                row["declared_distribution_schedules"] = {
+                    "state": "REPORTED_DECLARATIONS_NOT_ENTITLEMENTS",
+                    "items": list(schedules.values()), "aggregation": "NOT_PERFORMED",
+                    "spendable_cash_usd": None}
             row["allocation_authority"] = "NOT_APPROVED"
         tax_rate = _tax_rate(inputs, asset, period, at_ms)
         declared_future = Decimal(0)
@@ -420,11 +534,32 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
             if target <= 0 or basis is None:
                 raise ValueError("INCOME_GOAL_INVALID")
             remittance = goal.get("first_remittance_date_ms")
-            if type(remittance) is not int or remittance < at_ms:
+            if type(remittance) is not int or remittance <= 0:
                 remittance = None
             goal_result.update(target_usd=float(target), basis=goal["basis"], source=_public_proof(goal), first_remittance_date_ms=remittance)
             goal_result["reason"] = "INCOME_COMPONENTS_OR_NET_QUALIFICATION_INCOMPLETE"
-            goal_result["first_remittance_state"] = "CONFIRMED" if remittance is not None else "UNCONFIRMED"
+            goal_result["first_remittance_state"] = (
+                "UNCONFIRMED" if remittance is None else
+                "PAST_DATE_PAYMENT_UNVERIFIED" if remittance < at_ms else "CONFIRMED")
+            # Optional user-confirmed policy travels in the same period-bound
+            # proof. Never infer a horizon from the asset, or convert it to
+            # a lock on protective sales. Older inputs retain their shape.
+            if "strategic_holding_min_months" in goal:
+                months = goal["strategic_holding_min_months"]
+                valid_months = type(months) is int and months > 0
+                goal_result["strategic_holding_min_months"] = months if valid_months else None
+                goal_result["strategic_holding_horizon_state"] = (
+                    "USER_CONFIRMED" if valid_months else "BLOCKED_INVALID_HORIZON")
+            # Explicit brokerage cash still required for unpaid obligations;
+            # this is not the income target, a forecast, or an actual payment receipt.
+            if "payment_cash_reserve_usd" in goal:
+                try:
+                    reserve = _amount(goal["payment_cash_reserve_usd"])
+                    goal_result["payment_cash_reserve_usd"] = float(reserve)
+                    goal_result["payment_cash_reserve_state"] = "USER_CONFIRMED"
+                except (ValueError, OverflowError):
+                    goal_result["payment_cash_reserve_usd"] = None
+                    goal_result["payment_cash_reserve_state"] = "BLOCKED_INVALID_RESERVE"
             values = [totals[c][basis] for c in totals]
             if all(v is not None for v in values):
                 cash = sum((_amount(v) for v in values), Decimal(0))
@@ -432,6 +567,14 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                                    gap_usd=_money(max(Decimal(0), target - cash)), coverage_ratio=float(cash / target))
         except (KeyError, ValueError):
             goal_result["reason"] = "INCOME_GOAL_INVALID"
+    # A stale/invalid new-policy proof cannot silently revert to the legacy
+    # no-reserve-check path. Retain the missing qualification, never its value.
+    if (isinstance(goal, dict) and any(key in goal for key in
+            ("strategic_holding_min_months", "payment_cash_reserve_usd"))
+            and "payment_cash_reserve_state" not in goal_result):
+        goal_result["payment_cash_reserve_usd"] = None
+        goal_result["payment_cash_reserve_state"] = "UNCONFIRMED_OR_INVALID_POLICY_PROOF"
+    goal_result = guard_income_policy(goal_result, previous_income_policy_anchor, at_ms=at_ms)
     result = {"schema_version": INCOME_SCHEMA, "state": "AVAILABLE" if all(r["state"] != "BLOCKED" for r in totals.values()) else "PARTIAL",
               "as_of_ms": at_ms, "period": period, "assets": assets, "totals": totals, "income_goal": goal_result,
               **({"income_asset_scope": list(active_assets),
@@ -466,6 +609,8 @@ def build_asset_strategy_delta(
     portfolio_allocation_context: dict[str, Any] | None = None,
     issuer_announcement_wake: dict[str, Any] | None = None,
     fixed_income_inputs: dict[str, Any] | None = None,
+    previous_income_policy_anchor: Any = None,
+    archived_sats_schedules: Any = None,
     qualified_equity_prices: dict[str, Any] | None = None,
     at_ms: int = 0,
 ) -> dict[str, Any]:
@@ -502,7 +647,10 @@ def build_asset_strategy_delta(
         btc_delta = "STRENGTHEN_WATCH"
 
     income = build_fixed_income_summary(private_context=private_context, issuer_announcement_wake=issuer_announcement_wake,
-                                        inputs=fixed_income_inputs, at_ms=at_ms)
+                                        inputs=fixed_income_inputs, at_ms=at_ms,
+                                        previous_income_policy_anchor=previous_income_policy_anchor,
+                                        archived_sats_schedules=archived_sats_schedules,
+                                        include_sats="SATS" in (qualified_equity_prices or {}).get("assets", {}))
 
     strc_delta = "BLOCKED_INCOME_PROFILE"
     sata_delta = "BLOCKED_INCOME_PROFILE"
@@ -578,14 +726,16 @@ def build_asset_strategy_delta(
     }
 
     if "SATS" in income["assets"]:
-        result["assets"]["SATS"] = {"role": "INCOME_RESEARCH_CANDIDATE",
-            "strategy_delta": "REVIEW_EXISTING_EXPOSURE_NO_APPROVED_TARGET",
-            "decision_support": "RESEARCH_ONLY", "quantitative": income["assets"]["SATS"]}
+        result["assets"]["SATS"] = {"role": "INCOME_ENGINE",
+            "strategy_delta": sata_delta,
+            "decision_support": "READY_FOR_ANALYST", "quantitative": income["assets"]["SATS"]}
 
     if qualified_equity_prices is not None:
         # Sourced price facts supplement review; they grant no role, budget or
         # trade eligibility and cannot replace formal treasury valuation.
-        for asset in ("MSTR", "ASST", "STRC", "SATA"):
+        for asset in qualified_equity_prices["assets"]:
+            if asset not in result["assets"]:
+                continue
             result["assets"][asset]["price_evidence"] = deepcopy(
                 qualified_equity_prices["assets"][asset]
             )

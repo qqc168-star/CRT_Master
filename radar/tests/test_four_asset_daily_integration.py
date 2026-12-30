@@ -57,6 +57,29 @@ class FourAssetDailyIntegrationTests(unittest.TestCase):
         bind_pack(pack)
         return pack
 
+    def test_five_asset_price_enters_existing_pack_without_holdings(self):
+        from crt_radar.ibkr_market_health_sources import (
+            FIVE_ASSETS, build_five_asset_daily_proof, validate_five_asset_daily_proof)
+        fixture = daily_fixture.DailyEvidenceRunnerTests()
+        fixture.setUp()
+        old = daily_proof(at_ms=NOW_MS, session_date="20260731")
+        capture = {a: deepcopy(old["assets"]["MSTR"]["bars"]) for a in FIVE_ASSETS}
+        proof = build_five_asset_daily_proof(capture, observed_at_ms=NOW_MS,
+            request_started_at_ms=NOW_MS-1000)
+        with tempfile.TemporaryDirectory() as td:
+            pack = run_daily_evidence(fixture.registry, observation_db=Path(td)/"observations.sqlite3",
+                fetch_overrides=fixture.overrides, liquidation_aggregate_payload=fixture.aggregate(),
+                now_ms=NOW_MS, generated_at_ms=NOW_MS, qualified_equity_daily_source=proof)
+        snapshot = pack["qualified_equity_prices"]
+        self.assertEqual(snapshot, validate_five_asset_daily_proof(proof, at_ms=NOW_MS))
+        self.assertEqual(snapshot["state"], "VALID")
+        sats = pack["asset_strategy_delta"]["assets"]["SATS"]
+        self.assertEqual(sats["price_evidence"], snapshot["assets"]["SATS"])
+        self.assertEqual(sats["quantitative"]["current_terms"]["state"], "BLOCKED")
+        self.assertIsNone(sats["quantitative"]["credited"]["net_usd"])
+        from crt_radar.gpt_handoff import _bridge_market_context
+        self.assertEqual(_bridge_market_context(pack)["qualified_equity_prices"], snapshot)
+
     def test_daily_runner_seals_original_proof_and_independent_prices(self):
         fixture = daily_fixture.DailyEvidenceRunnerTests()
         fixture.setUp()

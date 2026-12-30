@@ -229,6 +229,19 @@ class FourAssetDailyProofTests(unittest.TestCase):
         self.assertEqual(proof["request_started_at_ms"], CAPTURE_MS)
         self.assertEqual(proof["observed_at_ms"], CAPTURE_MS)
 
+    def test_five_asset_native_request_pins_strive_sats_contract(self):
+        from crt_radar.ibkr_market_health_sources import FIVE_ASSETS, FIVE_DAILY_SCHEMA
+        adapter, instances = fake_history_adapter()
+        with patch(f"{MODULE}._native_history_app", side_effect=adapter), \
+                patch(f"{MODULE}.time.time", return_value=CAPTURE_MS / 1000):
+            proof = collect_ibkr_equity_daily_proof(five_asset_prices=True, timeout_seconds=0.001)
+        self.assertEqual(proof["schema_version"], FIVE_DAILY_SCHEMA)
+        self.assertEqual([args[1].symbol for args in instances[0].requests], list(FIVE_ASSETS))
+        contract = instances[0].requests[-1][1]
+        self.assertEqual((contract.conId, contract.primaryExchange, contract.currency),
+                         (935942856, "NASDAQ", "USD"))
+        self.assertEqual(proof["request_contract"]["sats_contract"]["con_id"], contract.conId)
+
     def test_failed_missing_and_timed_out_assets_preserve_other_completed_bars(self):
         for failure in ("error", "missing", "timeout", "raise"):
             with self.subTest(failure=failure):

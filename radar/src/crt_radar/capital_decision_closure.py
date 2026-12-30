@@ -22,7 +22,8 @@ EVIDENCE_REFERENCE_CONTRACT_VERSION = "CRT_CAPITAL_EVIDENCE_REFERENCES_V0.1"
 DECISION_SEMANTICS_CONTRACT_VERSION = "CRT_CAPITAL_DECISION_SEMANTICS_V0.1"
 TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.1"
 TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.2"
-TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.3"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3 = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.3"
+TWO_LAYER_ANALYSIS_CONTRACT_VERSION = "CRT_TWO_LAYER_ANALYSIS_INSTRUCTIONS_V0.4"
 LOCKS = {"production": "NOT_APPROVED", "external_action_authority": "NONE",
          "capital_decision_authority": "USER_ONLY", "machine_execution": "FORBIDDEN"}
 ACTIONS = ("BUY", "SELL", "HOLD", "WAIT", "ROTATE")
@@ -215,6 +216,48 @@ def _qualified(source, at_ms):
     return q
 
 
+def income_payment_reserve_blocker(goal, intent, *, require_current_policy=False):
+    """Check explicit current payment reserve against the existing TOTAL reserve.
+
+    Older policy records retain their historical meaning. Neither a yield goal
+    nor a past due date alone proves an unpaid obligation. A confirmed zero
+    payment reserve is permitted (e.g. separately funded or already paid).
+    """
+    if not isinstance(goal, dict) or not any(
+            key in goal for key in ("strategic_holding_horizon_state", "payment_cash_reserve_state")):
+        return "CURRENT_INCOME_PAYMENT_POLICY_REQUIRED" if require_current_policy else None
+    if goal.get("payment_cash_reserve_state") in {
+            "INCOME_POLICY_VERSION_ROLLBACK", "INCOME_POLICY_CONFIRMATION_CONFLICT",
+            "PREVIOUS_INCOME_POLICY_ANCHOR_INVALID", "CURRENT_INCOME_PAYMENT_POLICY_REQUIRED"}:
+        return goal["payment_cash_reserve_state"]
+    if require_current_policy:
+        if (goal.get("strategic_holding_horizon_state") != "USER_CONFIRMED"
+                or type(goal.get("strategic_holding_min_months")) is not int
+                or goal["strategic_holding_min_months"] <= 0
+                or goal.get("basis") != "NET"
+                or type(goal.get("first_remittance_date_ms")) is not int
+                or goal["first_remittance_date_ms"] <= 0):
+            return "CURRENT_INCOME_PAYMENT_POLICY_INCOMPLETE"
+        try:
+            number(goal.get("target_usd"), positive=True)
+        except ValueError:
+            return "CURRENT_INCOME_PAYMENT_POLICY_INCOMPLETE"
+    if goal.get("payment_cash_reserve_state") != "USER_CONFIRMED":
+        return "PAYMENT_CASH_RESERVE_UNCONFIRMED"
+    try:
+        require(isinstance(intent, dict) and intent.get("source") == "USER_CONFIRMED",
+                "PAYMENT_RESERVE_INTENT_UNCONFIRMED")
+        policy_clock = (goal.get("source") or {}).get("source_as_of_ms")
+        intent_clock = intent.get("confirmed_at_ms")
+        require(type(policy_clock) is int and type(intent_clock) is int
+                and 0 < policy_clock <= intent_clock, "PAYMENT_RESERVE_INTENT_STALE")
+        require(number(intent.get("reserved_usd")) >= number(goal.get("payment_cash_reserve_usd")),
+                "PAYMENT_RESERVE_NOT_COVERED")
+    except (ValueError, TypeError, KeyError, InvalidOperation) as exc:
+        return str(exc)
+    return None
+
+
 def normalize_spending_cap(source, *, at_ms):
     """Do not change analysis_cash_budget_usd. No proceeds or leverage inputs.
 
@@ -379,7 +422,8 @@ def _privacy(value, *, path=()):
         match = SENSITIVE.search(value)
         if match is not None:
             field = path[-1] if path else None
-            public_digest = (field in _PUBLIC_SHA256_FIELDS or path == ("event", "event_id"))
+            public_digest = (field in _PUBLIC_SHA256_FIELDS or path == ("event", "event_id")
+                             or path[-2:] == ("policy_anchor", "policy_value_hash"))
             # Narrow exception: only the exact lower-case SHA-256 form and
             # only the bc1 collision, never an embedded secret or free text.
             require(public_digest and value.startswith("bc1")
@@ -472,6 +516,9 @@ def semantic_evidence_catalog(projection):
                         role=role, ref=row["source_ref"], row=row)
 
     market = projection.get("market_context", {})
+    from .ibkr_market_health_sources import FIVE_DAILY_SOURCE_ID
+    if (market.get("qualified_equity_prices") or {}).get("source_id") == FIVE_DAILY_SOURCE_ID:
+        known_assets.add("SATS")
     # Section names below are existing explicit semantic mappings. Generic
     # synthetic directions, layer names and event wake sources grant no asset.
     btc_sections = {"btc_bull_validation", "btc_entry_gate", "btc_long_horizon_context", "btc_etf_evidence"}
@@ -759,20 +806,62 @@ TWO_LAYER_CONCENTRATION_GUIDANCE = (
 )
 
 
+# V0.1–V0.3 remain byte-for-byte replayable. Apply corrections only to
+# the unreleased V0.4 candidate, before appending its current guidance.
+_STRATEGIC_ROLE_V04_REPLACEMENTS = (
+    ("Combined STRC/SATA income-goal coverage", "Combined STRC/SATA/SATS income-goal coverage"),
+    ("Review both assets' risks with BTC strategy", "Review each income asset's risks with BTC strategy"),
+    ("STRC/SATA are not subject to the", "STRC/SATA/SATS are not subject to the"),
+    ("MSTR, ASST, STRC and SATA are the four lower-layer US security tools, not five peer assets.",
+     "MSTR, ASST, STRC, SATA and SATS are lower-layer US security tools, not peers of BTC."),
+    ("STRC/SATA require their own yield/distribution", "STRC/SATA/SATS require their own yield/distribution"),
+    ("Keep STRC/SATA approved policy separate from SATS research.",
+     "Keep approved income roles separate from unapproved target weights and research-only evidence."),
+    ("Do not apply MSTR/ASST mNAV requirements to STRC/SATA or research-only SATS.",
+     "Do not apply MSTR/ASST mNAV requirements to STRC/SATA/SATS."),
+)
+
+
+TWO_LAYER_STRATEGIC_ROLE_GUIDANCE = (
+    "\nCurrent strategic role alignment: "
+    "BTC is the strategic acquisition benchmark; MSTR and ASST compete as growth tools; "
+    "STRC, SATA and SATS compete as income tools, including existing exposure and proposed changes. "
+    "SATS is not restricted to research-only decisions because of its ticker or prior role. "
+    "This does not approve a three-carrier target split, any trade, or unqualified terms. "
+    "Use the user-confirmed strategic income holding horizon and dated net income/payment obligations "
+    "from qualified inputs; never substitute an old amount, infer a second obligation, or hard-code private policy. "
+    "For strategic income holdings compare sustained distributions, actual payment capacity, principal safety "
+    "and surplus realized net income available for growth after obligations. Do not routinely liquidate principal; "
+    "evaluate evidence-supported protective exits and user-authorized tactical exceptions separately. "
+    "Distinguish income capacity from cash available by the actual due date. Missing approved target weights "
+    "block exact target allocation, not all supported asset-level analysis. Preserve all evidence and authority locks. "
+)
+
+
 def request_instructions(source, semantic_catalog=None, *, two_layer=False,
                          two_layer_version=TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
-    instructions = REFERENCE_INSTRUCTIONS if semantic_catalog is None else INSTRUCTIONS + (
+    base = REFERENCE_INSTRUCTIONS if semantic_catalog is None else INSTRUCTIONS
+    layer = TWO_LAYER_INSTRUCTIONS
+    # Correct static instructions, never request-specific evidence values.
+    if two_layer and two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+        for old, new in _STRATEGIC_ROLE_V04_REPLACEMENTS:
+            base = base.replace(old, new)
+            layer = layer.replace(old, new)
+    instructions = base if semantic_catalog is None else base + (
         "\nBound factual claim catalog (JSON pointers into this supplied projection):\n" + json.dumps(
             semantic_catalog, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     if two_layer:
         require(two_layer_version in (TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_2,
+                                      TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3,
                                       TWO_LAYER_ANALYSIS_CONTRACT_VERSION), "CAPITAL_ENVELOPE_MISMATCH")
-        instructions += TWO_LAYER_INSTRUCTIONS
+        instructions += layer
         if two_layer_version != TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_1:
             instructions += TWO_LAYER_CAPITAL_ACTION_GUIDANCE
-        if two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+        if two_layer_version in (TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3, TWO_LAYER_ANALYSIS_CONTRACT_VERSION):
             instructions += TWO_LAYER_CONCENTRATION_GUIDANCE
+        if two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION:
+            instructions += TWO_LAYER_STRATEGIC_ROLE_GUIDANCE
     return instructions + "\nAllowed supporting_evidence reference catalog (code: meanings):\n" + json.dumps(
         evidence_reference_catalog(source), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -1080,6 +1169,11 @@ def _build_envelope(payload, source, *, at_ms, full_decision=False, legacy_refer
     semantic_catalog = (semantic_evidence_catalog(projection)
                         if full_decision and not legacy_references and not legacy_semantics else None)
     two_layer = semantic_catalog is not None and not legacy_two_layer
+    if two_layer and two_layer_version == TWO_LAYER_ANALYSIS_CONTRACT_VERSION and source.get("user_intent") is not None:
+        from .gpt_handoff import expand_bridge_field_names
+        income = (expand_bridge_field_names(payload)["market_context"].get("asset_strategy_delta") or {}).get("income_engine") or {}
+        blocker = income_payment_reserve_blocker(income.get("income_goal"), source["user_intent"])
+        require(blocker is None, blocker)
     serialized = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if not full_decision:
         require(len(serialized.encode("utf-8")) <= MAX_INPUT_UTF8_BYTES, "CAPITAL_INPUT_CAPACITY_EXCEEDED")

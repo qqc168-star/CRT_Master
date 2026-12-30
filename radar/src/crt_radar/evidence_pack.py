@@ -406,6 +406,7 @@ def build_evidence_pack(
     btc_long_horizon_context: dict[str, Any] | None = None,
     portfolio_allocation_inputs: dict[str, Any] | None = None,
     fixed_income_inputs: dict[str, Any] | None = None,
+    previous_income_policy_anchor: Any = None,
     btc_etf_archive: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(source_gate, dict):
@@ -555,11 +556,15 @@ def build_evidence_pack(
             )
         )
     if qualified_equity_daily_source is not None:
-        from .ibkr_market_health_sources import FOUR_DAILY_SCHEMA, validate_four_asset_daily_proof
+        from .ibkr_market_health_sources import (FOUR_DAILY_SCHEMA, FIVE_DAILY_SCHEMA,
+            validate_four_asset_daily_proof, validate_five_asset_daily_proof)
         pack["qualified_equity_daily_source"] = deepcopy(qualified_equity_daily_source)
         if (isinstance(qualified_equity_daily_source, dict)
-                and qualified_equity_daily_source.get("schema_version") == FOUR_DAILY_SCHEMA):
-            pack["qualified_equity_prices"] = validate_four_asset_daily_proof(
+                and qualified_equity_daily_source.get("schema_version") in {FOUR_DAILY_SCHEMA, FIVE_DAILY_SCHEMA}):
+            validate_prices = (validate_five_asset_daily_proof
+                if qualified_equity_daily_source["schema_version"] == FIVE_DAILY_SCHEMA
+                else validate_four_asset_daily_proof)
+            pack["qualified_equity_prices"] = validate_prices(
                 qualified_equity_daily_source, at_ms=generated_at)
     if (premarket_live_market_handoff is None) != (premarket_battle_map is None):
         raise ValueError("premarket handoff and battle map must be supplied together")
@@ -697,19 +702,27 @@ def build_evidence_pack(
     # Income facts do not depend on BTC research. Preserve unrelated legacy
     # bridges: an entirely absent income source is not a new market section.
     income_facts_present = any(
-        isinstance(fact, dict) and fact.get("security_id") in {"SEC-STRC-PERP", "SATA"}
+        isinstance(fact, dict) and fact.get("security_id") in {"SEC-STRC-PERP", "SATA", "SATS"}
         for event in (pack.get("issuer_announcement_wake") or {}).get("new_events", [])
         for fact in event.get("normalized_facts", [])
     )
+    archived_sats_schedules = []
+    if issuer_ct_archive is not None:
+        archived_sats_schedules = [
+            r for r in ((treasury_company_ct_inputs or {}).get("ASST", {}).get("source_binding") or {}).get("observations", [])
+            if r.get("claim") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"]
     capital_observed = ((private_context or {}).get("profile", {}).get("capital_reconciliation") or {}).get("broker_observed")
     if (assumption_watch_context is not None or fixed_income_inputs is not None
-            or capital_observed is not None or income_facts_present or "qualified_equity_prices" in pack):
+            or previous_income_policy_anchor is not None
+            or capital_observed is not None or income_facts_present or archived_sats_schedules or "qualified_equity_prices" in pack):
         pack["asset_strategy_delta"] = build_asset_strategy_delta(
             btc_entry_gate=btc_entry_gate, assumption_watch=assumption_watch,
             private_context=private_context,
             portfolio_allocation_context=pack.get("portfolio_allocation_context"),
             issuer_announcement_wake=pack.get("issuer_announcement_wake"),
             fixed_income_inputs=fixed_income_inputs, at_ms=generated_at,
+            previous_income_policy_anchor=previous_income_policy_anchor,
+            archived_sats_schedules=archived_sats_schedules,
             qualified_equity_prices=pack.get("qualified_equity_prices"),
         )
     if btc_etf_archive is not None:

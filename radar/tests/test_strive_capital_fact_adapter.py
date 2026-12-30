@@ -40,6 +40,30 @@ class StriveCapitalFactAdapterTests(unittest.TestCase):
         args.update(changes)
         return build_strive_capital_reflexivity_input(text, **args)
 
+    def test_sats_declared_schedule_checks_rows_total_and_date_order(self):
+        # Synthetic two-day announcement in the official table layout.
+        text = ("Strive, Inc. Cash Dividend Declaration on SATS "
+                "The board of directors declared daily cash dividends per share of SATS "
+                "for each business day for the period from January 1, 2027 to and including January 5, 2027 "
+                "(2 business days, or $0.1250 per share in the aggregate), "
+                "which represents a per annum dividend rate of 15.00% on SATS. "
+                "Record date Payment date Dividend December 31, 2026 January 4, 2027 $ 0.0625 "
+                "Record date Payment date Dividend January 4, 2027 January 5, 2027 $ 0.0625 "
+                "ROC Dividend Guidance")
+        fact = fact_map(self.sats(text))["SATS_DECLARED_DISTRIBUTION_SCHEDULE"]["value"]
+        self.assertEqual(fact["payment_count"], 2)
+        self.assertEqual(fact["declared_gross_per_share_usd"], "0.1250")
+        self.assertEqual(fact["entitlement_state"], "NOT_VERIFIED")
+        self.assertEqual(fact["cash_receipt_state"], "NOT_VERIFIED")
+        for bad in (text.replace("$0.1250", "$0.1300"),
+                    text.replace("2 business days", "3 business days"),
+                    text.replace("January 4, 2027 January 5, 2027", "January 4, 2027 January 4, 2027")):
+            self.assertEqual(self.sats(bad)["issuer_facts"]["items"], [])
+        reversed_columns = text.replace("Record date Payment date", "Payment date Record date").replace(
+            "December 31, 2026 January 4, 2027", "January 4, 2027 December 31, 2026").replace(
+            "January 4, 2027 January 5, 2027", "January 5, 2027 January 4, 2027")
+        self.assertEqual(fact_map(self.sats(reversed_columns))["SATS_DECLARED_DISTRIBUTION_SCHEDULE"]["value"], fact)
+
     def test_sats_pricing_is_not_settlement_or_listing(self):
         result = self.sats()
         terms = fact_map(result)["SATS_OFFERING_TERMS"]["value"]

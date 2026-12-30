@@ -42,6 +42,7 @@ class DailyCapitalSourceTests(unittest.TestCase):
         self.inputs["qualification"]["observation_hash"] = self.broker["observation_hash"]
 
     def prepare(self, **context_inputs):
+        context_inputs.setdefault("fixed_income_inputs", self._payment_policy(0))
         self.pack = run_daily_evidence(self.market.registry, observation_db=self.root / "observations.sqlite",
             fetch_overrides=self.market.overrides, liquidation_aggregate_payload=self.market.aggregate(),
             now_ms=NOW, generated_at_ms=NOW, broker_capital_observation=self.broker,
@@ -183,6 +184,114 @@ class DailyCapitalSourceTests(unittest.TestCase):
         self.assertEqual(result["binding"]["valid_until_ms"], NOW + 240_000)
         self.assertEqual(result["claim_states"]["spending_cap"]["amount_usd"], "800.00")
 
+    def _payment_policy(self, reserve):
+        from tests.test_fixed_income_summary import record, ms
+        from crt_radar.asset_strategy_delta import INCOME_INPUT_SCHEMA
+        period = {"start_ms": ms("2026-07-01"), "end_ms": ms("2027-01-01")}
+        confirmed = self.intent["confirmed_at_ms"]
+        goal = record("USER_CONFIRMED", version="synthetic-payment-policy",
+            as_of_ms=NOW, valid_until_ms=NOW + 240_000, period=period,
+            confirmed_at_ms=confirmed, source_ref={"source_as_of_ms": confirmed,
+                "evidence_hash": "a" * 64}, target_usd=1200, basis="NET",
+            first_remittance_date_ms=ms("2026-12-01"),
+            strategic_holding_min_months=96, payment_cash_reserve_usd=reserve)
+        return {"schema_version": INCOME_INPUT_SCHEMA, "period": period, "income_goal": goal}
+
+    def test_missing_current_policy_blocks_new_daily_cash_not_market_or_positions(self):
+        self.prepare(fixed_income_inputs=None)
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("CURRENT_INCOME_PAYMENT_POLICY_REQUIRED", result["blockers"])
+        self.assertEqual(result["source"]["broker_observation"], self.broker)
+        self.assertIsNone(result["source"]["user_intent"])
+        self.assertEqual(result["claim_states"]["spending_cap"]["state"], "BLOCKED")
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
+
+    def test_legacy_policy_cannot_restore_new_daily_cash(self):
+        from tests.test_fixed_income_summary import seal
+        policy = self._payment_policy(0)
+        goal = policy["income_goal"]
+        goal.pop("strategic_holding_min_months")
+        goal.pop("payment_cash_reserve_usd")
+        seal(goal)
+        self.prepare(fixed_income_inputs=policy)
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("CURRENT_INCOME_PAYMENT_POLICY_REQUIRED", result["blockers"])
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
+
+    def test_policy_identity_survives_missing_cycle_and_rejects_rollback(self):
+        from crt_radar.asset_strategy_delta import guard_income_policy, income_policy_anchor
+        goal = {"source": {"source_as_of_ms": NOW - 2000},
+                "strategic_holding_horizon_state": "USER_CONFIRMED",
+                "strategic_holding_min_months": 96, "basis": "NET",
+                "first_remittance_date_ms": NOW + 10000, "target_usd": 1300,
+                "payment_cash_reserve_usd": 90, "payment_cash_reserve_state": "USER_CONFIRMED"}
+        old = income_policy_anchor(goal)
+        newer = deepcopy(goal)
+        newer["source"]["source_as_of_ms"] += 500
+        newer["target_usd"] = 1100
+        accepted = guard_income_policy(newer, old, at_ms=NOW)
+        anchor = accepted["policy_anchor"]
+        self.assertGreater(anchor["confirmed_at_ms"], old["confirmed_at_ms"])
+        missing = guard_income_policy({}, anchor, at_ms=NOW)
+        self.assertEqual(missing["policy_anchor"], anchor)
+        self.assertIsNone(missing["target_usd"])
+        rollback = guard_income_policy(goal, missing["policy_anchor"], at_ms=NOW)
+        self.assertEqual(rollback["reason"], "INCOME_POLICY_VERSION_ROLLBACK")
+        self.assertEqual(rollback["policy_anchor"], anchor)
+        conflict = deepcopy(newer)
+        conflict["payment_cash_reserve_usd"] = 0
+        self.assertEqual(guard_income_policy(conflict, anchor, at_ms=NOW)["reason"],
+                         "INCOME_POLICY_CONFIRMATION_CONFLICT")
+        refreshed = deepcopy(newer)
+        refreshed["source"]["proof_hash"] = "different-transport-proof"
+        self.assertEqual(guard_income_policy(refreshed, anchor, at_ms=NOW)["policy_anchor"], anchor)
+
+    def test_known_newer_policy_blocks_daily_rollback(self):
+        from crt_radar.asset_strategy_delta import income_policy_anchor
+        prior = income_policy_anchor({"source": {"source_as_of_ms": NOW},
+            "strategic_holding_horizon_state": "USER_CONFIRMED", "strategic_holding_min_months": 96,
+            "basis": "NET", "first_remittance_date_ms": NOW + 10000, "target_usd": 1100,
+            "payment_cash_reserve_usd": 90, "payment_cash_reserve_state": "USER_CONFIRMED"})
+        self.prepare(previous_income_policy_anchor=prior)
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("INCOME_POLICY_VERSION_ROLLBACK", result["blockers"])
+        self.assertEqual(result["source"]["broker_observation"], self.broker)
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
+        summary = self.pack["asset_strategy_delta"]["income_engine"]
+        self.assertEqual(summary["income_goal"]["policy_anchor"], prior)
+        self.assertIsNone(summary["income_goal"]["target_usd"])
+
+    def test_uncovered_payment_reserve_blocks_cash_without_erasing_broker(self):
+        self.prepare(fixed_income_inputs=self._payment_policy(90))
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertIn("PAYMENT_RESERVE_NOT_COVERED", result["blockers"])
+        self.assertEqual(result["source"]["broker_observation"], self.broker)
+        self.assertIsNone(result["source"]["user_intent"])
+        self.assertEqual(result["claim_states"]["spending_cap"]["state"], "BLOCKED")
+        self.assertIsNone(result["claim_states"]["spending_cap"]["amount_usd"])
+        c.build_envelope(self.payload, result["source"], at_ms=NOW, full_decision=True)
+        bad = deepcopy(result["source"])
+        bad["user_intent"] = self.inputs["user_intent"]
+        with self.assertRaisesRegex(ValueError, "PAYMENT_RESERVE_NOT_COVERED"):
+            c.build_envelope(self.payload, bad, at_ms=NOW, full_decision=True)
+        old = c._build_envelope(self.payload, bad, at_ms=NOW, full_decision=True,
+            two_layer_version=c.TWO_LAYER_ANALYSIS_CONTRACT_VERSION_V0_3)
+        self.assertEqual(c.validate_envelope(old), old)
+
+    def test_covered_payment_reserve_is_not_deducted_twice(self):
+        self.intent["reserved_usd"] = 90
+        self.inputs["user_intent"]["reserved_usd"] = 90
+        self.prepare(fixed_income_inputs=self._payment_policy(90))
+        result = self.bind()
+        self.assertEqual(result["state"], "SOURCE_BOUND", result)
+        self.assertEqual(result["claim_states"]["spending_cap"]["amount_usd"], "710.00")
+        self.assertEqual(result["source"]["user_intent"]["reserved_usd"], 90)
+        c.build_envelope(self.payload, result["source"], at_ms=NOW, full_decision=True)
+
     def test_legacy_intent_never_invents_no_leverage_or_full_approval(self):
         self.inputs.pop("user_intent")
         self.prepare()
@@ -309,6 +418,8 @@ class DailyCapitalSourceTests(unittest.TestCase):
         outbox = self.root / "outbox"
         intent_path.write_text(json.dumps(self.intent), encoding="utf-8")
         inputs_path.write_text(json.dumps(self.inputs), encoding="utf-8")
+        policy_path = private / "income-policy.json"
+        policy_path.write_text(json.dumps(self._payment_policy(0)), encoding="utf-8")
         # This unrelated retained snapshot must not participate in a live capture.
         (private / "broker-capital-observation.json").write_text(
             json.dumps(synthetic_observation(NOW - 20_000)), encoding="utf-8")
@@ -316,6 +427,7 @@ class DailyCapitalSourceTests(unittest.TestCase):
             "--output", str(evidence), "--private-profile", str(private / "missing-profile.json"),
             "--observe-broker-capital", "--user-capital-intent", str(intent_path),
             "--capital-decision-inputs", str(inputs_path), "--capital-source-output", str(source_output),
+            "--fixed-income-inputs", str(policy_path),
             "--source-main-sha", MAIN, "--handoff-output", str(self.root / "handoff.json"),
             "--handoff-ledger", str(self.root / "cli-handoff.jsonl"), "--bridge-outbox-dir", str(outbox)]
         clock = [NOW]
