@@ -128,6 +128,28 @@ class FixedIncomeTests(unittest.TestCase):
         self.inputs["income_capital_scenario"] = scenario
         self.assertEqual(self.build()["income_capital_competition"], r)
 
+    def test_sats_declared_schedule_does_not_become_current_terms_or_cash(self):
+        text = ("Strive, Inc. Cash Dividend Declaration on SATS "
+                "The board of directors declared daily cash dividends per share of SATS "
+                "for each business day for the period from January 1, 2027 to and including January 5, 2027 "
+                "(2 business days, or $0.1250 per share in the aggregate), "
+                "which represents a per annum dividend rate of 15.00% on SATS. "
+                "Record date Payment date Dividend December 31, 2026 January 4, 2027 $ 0.0625 "
+                "January 4, 2027 January 5, 2027 $ 0.0625 ROC Dividend Guidance")
+        event = official_event("SATA", document="synthetic-sats-declaration")
+        event["document_evidence_hash"] = sha256(text.encode()).hexdigest()
+        event["normalized_facts"] = _normalized_official_facts(event, text.encode(), observed_at_ms=NOW)
+        event["event_hash"] = _hash({k: v for k, v in event.items() if k != "event_hash"})
+        result = build_fixed_income_summary(private_context=None, issuer_announcement_wake=wake(event), at_ms=NOW)
+        row = result["assets"]["SATS"]
+        schedules = row["declared_distribution_schedules"]
+        self.assertEqual(schedules["items"][0]["reported_schedule"]["payment_count"], 2)
+        self.assertIsNone(schedules["spendable_cash_usd"])
+        self.assertEqual(row["current_terms"]["state"], "BLOCKED")
+        self.assertIsNone(row["credited"]["net_usd"])
+        self.assertIsNone(row["receivable"]["gross_usd"])
+        self.assertIsNone(row["future_undeclared"]["gross_usd"])
+
     def test_sats_only_official_event_enters_pack_without_broker_or_income_inputs(self):
         from test_strive_capital_fact_adapter import SATS_TERMS
         from tests.test_daily_evidence_runner import DailyEvidenceRunnerTests

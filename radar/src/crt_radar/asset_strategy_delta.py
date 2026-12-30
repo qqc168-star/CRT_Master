@@ -140,6 +140,25 @@ def _official_terms(wakes: list[Any], *, at_ms: int) -> dict[str, list[dict[str,
                                     "source_ref": deepcopy(ref), "announcement_at_ms": ref["source_as_of_ms"]})
                         except (ValueError, KeyError, TypeError, OverflowError):
                             pass
+                # Issuer-declared schedule is neither a current rate proof nor
+                # evidence of the holder's entitlement or actual cash receipt.
+                if (event["issuer_id"] == "STRIVE_INC"
+                        and fact.get("issuer_id") == "CIK-0001920406"
+                        and fact.get("security_id") == "SATS"
+                        and fact.get("fact_type") == "SATS_DECLARED_DISTRIBUTION_SCHEDULE"
+                        and fact.get("quality_state") == "VALID_REPORTED"
+                        and isinstance(ref, dict) and isinstance(value, dict)
+                        and ref.get("source_id") == "STRIVE_OFFICIAL_CAPITAL_DISCLOSURE"
+                        and ref.get("evidence_hash") == event.get("document_evidence_hash")
+                        and type(ref.get("source_as_of_ms")) is int
+                        and 0 < ref["source_as_of_ms"] <= at_ms
+                        and value.get("entitlement_state") == "NOT_VERIFIED"
+                        and value.get("cash_receipt_state") == "NOT_VERIFIED"):
+                    key = ("SATS_DECLARED_SCHEDULE", ref.get("document_id"), ref.get("evidence_hash"))
+                    if key not in seen:
+                        seen.add(key)
+                        terms["SATS"].append({"reported_schedule": deepcopy(value),
+                            "source_ref": deepcopy(ref), "announcement_at_ms": ref["source_as_of_ms"]})
                 for asset, (event_issuer, issuer, security, source) in _ISSUERS.items():
                     ref = fact.get("source_ref") or {}
                     metadata = fact.get("distribution_terms") or {}
@@ -350,7 +369,7 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                "receivable": _component("EX_DATE_ENTITLEMENT_UNQUALIFIED"),
                "future_undeclared": _component("FORECAST_INPUTS_UNQUALIFIED")}
         if asset == "SATS":
-            reported = terms[asset]
+            reported = [t for t in terms[asset] if t.get("reported_offering_only") is True]
             latest = [t for t in reported if t["announcement_at_ms"] == max(
                 (x["announcement_at_ms"] for x in reported), default=0)]
             row["reported_offering_terms"] = (
@@ -358,6 +377,14 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
                  "annual_gross_per_share_usd": _money(_amount(latest[0]["stated_amount_usd"]) * _amount(latest[0]["annual_rate"]))}
                 if latest and len({(t["annual_rate"], t["stated_amount_usd"]) for t in latest}) == 1
                 else {"qualification": "BLOCKED", "reason": "SATS_OFFERING_TERMS_MISSING_OR_CONFLICTING"})
+            schedules = [t for t in terms[asset] if "reported_schedule" in t]
+            if schedules:
+                # Preserve individual dated declarations without summing
+                # potentially superseded or overlapping announcements.
+                row["declared_distribution_schedules"] = {
+                    "state": "REPORTED_DECLARATIONS_NOT_ENTITLEMENTS",
+                    "items": deepcopy(schedules), "aggregation": "NOT_PERFORMED",
+                    "spendable_cash_usd": None}
             row["allocation_authority"] = "NOT_APPROVED"
         tax_rate = _tax_rate(inputs, asset, period, at_ms)
         declared_future = Decimal(0)

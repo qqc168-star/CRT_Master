@@ -4,6 +4,7 @@ import hashlib
 import math
 import re
 from datetime import datetime, timezone
+from decimal import Decimal
 from html.parser import HTMLParser
 from typing import Any
 
@@ -18,6 +19,49 @@ ASST_SECURITY_ID = "ASST"
 SATA_SECURITY_ID = "SATA"
 EXTERNAL_ACTION_AUTHORITY = "NONE"
 EMPTY_REASON = "VERIFIED_NO_MATCH"
+
+
+def parse_sats_schedule(text):
+    # Isolate issuer's SATS cash declaration, including continuation tables.
+    parts = re.split(r'\bCash Dividend Declaration on SATS\b', text, flags=re.I)
+    if len(parts) != 2:
+        return None
+    section = re.split(r'\b(?:ROC Dividend Guidance|SIGNATURE|Cash Dividend Declaration on SATA)\b', parts[1], maxsplit=1, flags=re.I)[0]
+    if not re.search(r'board of directors declared daily cash dividends',section,re.I):
+        return None
+    date = r'([A-Za-z]+\s+\d{1,2},\s+\d{4})'
+    period = re.search(r'period from '+date+r'\s+to and including '+date,section,re.I)
+    count = re.search(r'\((\d+) business days(?:, or| in the aggregate)',section,re.I)
+    total = re.search(r'\$([\d.]+)\s*(?:per share\s+)?in the aggregate',section,re.I)
+    rate = re.search(r'per annum dividend rate of ([\d.]+)% on SATS',section,re.I)
+    if not all((period,count,total,rate)):
+        return None
+    headers = re.split(r'\b(Record date\s+Payment date|Payment date\s+Record date)\s+Dividend\b',section,flags=re.I)
+    if len(headers) < 3:
+        return None
+    def ms(s):
+        return int(datetime.strptime(s,'%B %d, %Y').replace(tzinfo=timezone.utc).timestamp()*1000)
+    rows=[]
+    try:
+        start,end=map(ms,period.groups())
+        for i in range(1,len(headers),2):
+            record_first=headers[i].lower().startswith('record')
+            for a,b,v in re.findall(date+r'\s+'+date+r'\s+\$\s*([\d.]+)',headers[i+1]):
+                record,payment=map(ms,(a,b) if record_first else (b,a))
+                amount=Decimal(v)
+                if not (record < payment and start <= payment <= end and amount > 0):
+                    return None
+                rows.append({'record_date_ms':record,'payment_date_ms':payment,'gross_per_share_usd':str(amount)})
+        if (len(rows)!=int(count[1]) or len({r['payment_date_ms'] for r in rows})!=len(rows)
+                or sum((Decimal(r['gross_per_share_usd']) for r in rows),Decimal(0))!=Decimal(total[1])
+                or not 0 < Decimal(rate[1]) <= 100):
+            return None
+        return {'period_start_ms':start,'period_end_ms':end,'annual_rate_pct':float(rate[1]),
+                'declared_gross_per_share_usd':str(Decimal(total[1])),'payment_count':len(rows),
+                'payments':sorted(rows,key=lambda r:r['payment_date_ms']), 'date_precision':'DATE_ONLY',
+                'entitlement_state':'NOT_VERIFIED','cash_receipt_state':'NOT_VERIFIED'}
+    except (ValueError,ArithmeticError):
+        return None
 
 
 def _sats_offering(text, source_ref, accepted, retrieved, issuer_id):
@@ -495,6 +539,17 @@ def build_strive_capital_reflexivity_input(
     )
 
     if mode == "SATS_TERMS":
+        if re.search(r"\bCash Dividend Declaration on SATS\b", text, re.I):
+            schedule = (parse_sats_schedule(text) if issuer_id == ISSUER_ID
+                        and accepted_at_ms and retrieved_at_ms and retrieved_at_ms >= accepted_at_ms
+                        and re.search(r"Strive,?\s+Inc\.", text, re.I) else None)
+            facts = [] if schedule is None else [_fact(
+                fact_type="SATS_DECLARED_DISTRIBUTION_SCHEDULE", value=schedule,
+                unit="STRUCTURED_REPORTED_TERMS", security_id="SATS",
+                accepted_at_ms=accepted_at_ms, source_ref=source_ref)]
+            blockers = [] if facts else [_blocker("SATS_DECLARED_SCHEDULE_UNVERIFIED",
+                ["SATS_DECLARED_DISTRIBUTION_SCHEDULE"], "Require matching issuer, dates, row count and declared total.")]
+            return _result(facts=facts, blockers=blockers, security_id="SATS", source_ref=source_ref, mode=mode)
         return _sats_offering(text, source_ref, accepted_at_ms, retrieved_at_ms, issuer_id)
 
     blockers: list[dict[str, Any]] = []
