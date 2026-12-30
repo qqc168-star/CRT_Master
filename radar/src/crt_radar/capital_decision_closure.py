@@ -516,6 +516,9 @@ def semantic_evidence_catalog(projection):
                         role=role, ref=row["source_ref"], row=row)
 
     market = projection.get("market_context", {})
+    from .ibkr_market_health_sources import FIVE_DAILY_SOURCE_ID
+    if (market.get("qualified_equity_prices") or {}).get("source_id") == FIVE_DAILY_SOURCE_ID:
+        known_assets.add("SATS")
     # Section names below are existing explicit semantic mappings. Generic
     # synthetic directions, layer names and event wake sources grant no asset.
     btc_sections = {"btc_bull_validation", "btc_entry_gate", "btc_long_horizon_context", "btc_etf_evidence"}

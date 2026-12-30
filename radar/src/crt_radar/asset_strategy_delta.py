@@ -316,7 +316,8 @@ def guard_income_policy(goal, previous_anchor, *, at_ms):
 def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake: Any = None,
                                inputs: Any = None, at_ms: int = 0,
                                previous_income_policy_anchor: Any = None,
-                               archived_sats_schedules: Any = None) -> dict[str, Any]:
+                               archived_sats_schedules: Any = None,
+                               include_sats: bool = False) -> dict[str, Any]:
     """Extend the existing income engine; independent of BTC research or trades.
 
     Inputs are read-only, source-bound records, never synthesized from legacy
@@ -368,7 +369,7 @@ def build_fixed_income_summary(*, private_context: Any, issuer_announcement_wake
     # SATS is included when the broker actually holds it or this run has
     # offering/ledger evidence. Preserve the historical dual-only shape when
     # neither is present; do not invent a SATS allocation mandate.
-    has_sats = bool(terms["SATS"] or
+    has_sats = bool(include_sats or terms["SATS"] or
         (observation and any(r["asset"] == "SATS" and r["quantity"] != 0 for r in observation["holdings"]))
         or (statement_ok and any(isinstance(r, dict) and r.get("asset") == "SATS"
                     for r in statement["transactions"] + (statement.get("entitlements")
@@ -648,7 +649,8 @@ def build_asset_strategy_delta(
     income = build_fixed_income_summary(private_context=private_context, issuer_announcement_wake=issuer_announcement_wake,
                                         inputs=fixed_income_inputs, at_ms=at_ms,
                                         previous_income_policy_anchor=previous_income_policy_anchor,
-                                        archived_sats_schedules=archived_sats_schedules)
+                                        archived_sats_schedules=archived_sats_schedules,
+                                        include_sats="SATS" in (qualified_equity_prices or {}).get("assets", {}))
 
     strc_delta = "BLOCKED_INCOME_PROFILE"
     sata_delta = "BLOCKED_INCOME_PROFILE"
@@ -731,7 +733,9 @@ def build_asset_strategy_delta(
     if qualified_equity_prices is not None:
         # Sourced price facts supplement review; they grant no role, budget or
         # trade eligibility and cannot replace formal treasury valuation.
-        for asset in ("MSTR", "ASST", "STRC", "SATA"):
+        for asset in qualified_equity_prices["assets"]:
+            if asset not in result["assets"]:
+                continue
             result["assets"][asset]["price_evidence"] = deepcopy(
                 qualified_equity_prices["assets"][asset]
             )

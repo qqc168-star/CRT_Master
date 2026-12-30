@@ -556,11 +556,15 @@ def build_evidence_pack(
             )
         )
     if qualified_equity_daily_source is not None:
-        from .ibkr_market_health_sources import FOUR_DAILY_SCHEMA, validate_four_asset_daily_proof
+        from .ibkr_market_health_sources import (FOUR_DAILY_SCHEMA, FIVE_DAILY_SCHEMA,
+            validate_four_asset_daily_proof, validate_five_asset_daily_proof)
         pack["qualified_equity_daily_source"] = deepcopy(qualified_equity_daily_source)
         if (isinstance(qualified_equity_daily_source, dict)
-                and qualified_equity_daily_source.get("schema_version") == FOUR_DAILY_SCHEMA):
-            pack["qualified_equity_prices"] = validate_four_asset_daily_proof(
+                and qualified_equity_daily_source.get("schema_version") in {FOUR_DAILY_SCHEMA, FIVE_DAILY_SCHEMA}):
+            validate_prices = (validate_five_asset_daily_proof
+                if qualified_equity_daily_source["schema_version"] == FIVE_DAILY_SCHEMA
+                else validate_four_asset_daily_proof)
+            pack["qualified_equity_prices"] = validate_prices(
                 qualified_equity_daily_source, at_ms=generated_at)
     if (premarket_live_market_handoff is None) != (premarket_battle_map is None):
         raise ValueError("premarket handoff and battle map must be supplied together")
