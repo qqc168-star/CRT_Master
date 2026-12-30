@@ -18,6 +18,12 @@ ASSETS = ("MSTR", "ASST")
 FOUR_ASSETS = ("MSTR", "ASST", "STRC", "SATA")
 FOUR_DAILY_SCHEMA = "CRT_FOUR_ASSET_IBKR_DAILY_V0.1"
 FOUR_DAILY_SOURCE_ID = "CRT-CONN-FOUR-ASSET-IBKR-EQUITY-DAILY-001"
+FIVE_ASSETS = (*FOUR_ASSETS, "SATS")
+FIVE_DAILY_SCHEMA = "CRT_FIVE_ASSET_IBKR_DAILY_V0.1"
+FIVE_DAILY_SOURCE_ID = "CRT-CONN-FIVE-ASSET-IBKR-EQUITY-DAILY-001"
+SATS_REQUEST_CONTRACT = {"con_id": 935942856, "symbol": "SATS",
+    "security_type": "STK", "currency": "USD", "primary_exchange": "NASDAQ",
+    "exchange": "SMART"}
 PRICE_BASIS = "IBKR_TRADES_SPLIT_ADJUSTED_DIVIDEND_UNADJUSTED"
 INFORMATIONAL_ERROR_CODES = {1102, 2104, 2106, 2107, 2108, 2158, 10167}
 
@@ -204,21 +210,34 @@ def build_four_asset_daily_proof(
     request_started_at_ms: int,
     failures: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Bind captured vendor bars and request semantics without qualifying closes."""
-    if not isinstance(capture, dict) or set(capture) - set(FOUR_ASSETS):
+    """Preserve the original four-asset capture receipt."""
+    return _build_equity_daily_proof(capture, observed_at_ms=observed_at_ms,
+        request_started_at_ms=request_started_at_ms, failures=failures, five=False)
+
+
+def build_five_asset_daily_proof(capture: Any, *, observed_at_ms: int,
+        request_started_at_ms: int, failures: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Opt-in five-asset receipt, not an external attestation of vendor data."""
+    return _build_equity_daily_proof(capture, observed_at_ms=observed_at_ms,
+        request_started_at_ms=request_started_at_ms, failures=failures, five=True)
+
+
+def _build_equity_daily_proof(capture, *, observed_at_ms, request_started_at_ms, failures, five):
+    scope = FIVE_ASSETS if five else FOUR_ASSETS
+    if not isinstance(capture, dict) or set(capture) - set(scope):
         raise IbkrMarketHealthSourceError("four-asset capture scope invalid")
     if (type(request_started_at_ms) is not int
             or type(observed_at_ms) is not int
             or not 0 < request_started_at_ms <= observed_at_ms):
         raise IbkrMarketHealthSourceError("daily proof capture clocks invalid")
     failures = [] if failures is None else failures
-    request_ids = {1000 + index for index in range(len(FOUR_ASSETS))}
+    request_ids = {1000 + index for index in range(len(scope))}
     if (not isinstance(failures, list)
             or any(not isinstance(row, dict) or row.get("req_id") not in request_ids
                    or type(row.get("code")) is not int for row in failures)):
         raise IbkrMarketHealthSourceError("daily proof failure scope invalid")
     assets: dict[str, Any] = {}
-    for index, asset in enumerate(FOUR_ASSETS):
+    for index, asset in enumerate(scope):
         bars = capture.get(asset, [])
         if not isinstance(bars, list):
             raise IbkrMarketHealthSourceError(f"{asset} raw daily bars must be a list")
@@ -232,15 +251,15 @@ def build_four_asset_daily_proof(
         }
     calendar = _four_asset_market_calendar()
     proof = {
-        "schema_version": FOUR_DAILY_SCHEMA,
-        "source_id": FOUR_DAILY_SOURCE_ID,
+        "schema_version": FIVE_DAILY_SCHEMA if five else FOUR_DAILY_SCHEMA,
+        "source_id": FIVE_DAILY_SOURCE_ID if five else FOUR_DAILY_SOURCE_ID,
         "request_started_at_ms": request_started_at_ms,
         "observed_at_ms": observed_at_ms,
         "timezone": "America/New_York",
         "calendar_id": calendar["calendar_id"],
         "calendar_hash": canonical_hash(calendar),
         "request_contract": {
-            "assets": list(FOUR_ASSETS),
+            "assets": list(scope),
             "api_method": "reqHistoricalData",
             "duration": "2 M",
             "bar_size": "1 day",
@@ -254,6 +273,8 @@ def build_four_asset_daily_proof(
         "assets": assets,
         **AUTHORITY,
     }
+    if five:
+        proof["request_contract"]["sats_contract"] = deepcopy(SATS_REQUEST_CONTRACT)
     proof["proof_hash"] = canonical_hash(proof)
     return proof
 
@@ -266,14 +287,18 @@ def collect_ibkr_equity_daily_proof(
     timeout_seconds: float = 30.0,
     observed_at_ms: int | None = None,
     four_asset_prices: bool = False,
+    five_asset_prices: bool = False,
 ) -> dict[str, Any]:
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise IbkrMarketHealthSourceError("IBKR host must remain loopback")
     if port <= 0 or client_id < 0 or timeout_seconds <= 0:
         raise IbkrMarketHealthSourceError("IBKR connection parameters invalid")
-    assets = FOUR_ASSETS if four_asset_prices else ASSETS
+    if four_asset_prices and five_asset_prices:
+        raise IbkrMarketHealthSourceError("daily capture modes are mutually exclusive")
+    expanded_prices = four_asset_prices or five_asset_prices
+    assets = FIVE_ASSETS if five_asset_prices else FOUR_ASSETS if four_asset_prices else ASSETS
     App, Contract = (_native_history_app(assets=assets)
-                     if four_asset_prices else _native_history_app())
+                     if expanded_prices else _native_history_app())
     app = App()
     thread: threading.Thread | None = None
     request_started_at_ms: int | None = None
@@ -295,6 +320,9 @@ def collect_ibkr_equity_daily_proof(
             contract.secType = "STK"
             contract.exchange = "SMART"
             contract.currency = "USD"
+            if five_asset_prices and asset == "SATS":
+                contract.conId = SATS_REQUEST_CONTRACT["con_id"]
+                contract.primaryExchange = SATS_REQUEST_CONTRACT["primary_exchange"]
             try:
                 app.reqHistoricalData(
                     request_id,
@@ -309,7 +337,7 @@ def collect_ibkr_equity_daily_proof(
                     [],
                 )
             except Exception as exc:
-                if not four_asset_prices:
+                if not expanded_prices:
                     raise
                 with app.lock:
                     app.failures.append({"req_id": request_id, "code": -1,
@@ -317,12 +345,12 @@ def collect_ibkr_equity_daily_proof(
                 app.done[request_id].set()
         deadline = time.monotonic() + timeout_seconds
         for request_id, event in app.done.items():
-            if four_asset_prices and event.is_set():
+            if expanded_prices and event.is_set():
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not event.wait(remaining):
                 message = f"IBKR daily history request {request_id} timed out"
-                if not four_asset_prices:
+                if not expanded_prices:
                     raise IbkrMarketHealthSourceError(message)
                 with app.lock:
                     app.failures.append({"req_id": request_id, "code": -1,
@@ -337,18 +365,19 @@ def collect_ibkr_equity_daily_proof(
     with app.lock:
         failures = deepcopy(app.failures)
         capture = deepcopy(app.rows)
-    if failures and (not four_asset_prices
+    if failures and (not expanded_prices
                      or any(row.get("req_id") not in app.done for row in failures)):
         raise IbkrMarketHealthSourceError(
             "IBKR daily history failed: "
             + json.dumps([{"code": row["code"]} for row in failures]
-                         if four_asset_prices else failures,
+                         if expanded_prices else failures,
                          ensure_ascii=False, sort_keys=True)
         )
     observed = (int(time.time() * 1000)
-                if four_asset_prices or observed_at_ms is None else observed_at_ms)
-    if four_asset_prices:
-        return build_four_asset_daily_proof(
+                if expanded_prices or observed_at_ms is None else observed_at_ms)
+    if expanded_prices:
+        builder = build_five_asset_daily_proof if five_asset_prices else build_four_asset_daily_proof
+        return builder(
             capture,
             observed_at_ms=observed,
             request_started_at_ms=request_started_at_ms,
@@ -377,6 +406,14 @@ def collect_ibkr_equity_daily_proof(
 
 
 def validate_four_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
+    return _validate_equity_daily_proof(raw, at_ms=at_ms, five=False)
+
+
+def validate_five_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
+    return _validate_equity_daily_proof(raw, at_ms=at_ms, five=True)
+
+
+def _validate_equity_daily_proof(raw: Any, *, at_ms: int, five: bool) -> dict[str, Any]:
     """Qualify each retained close without completing bars on a replay clock.
 
     Hashes prove local content integrity, not an external attestation of IBKR.
@@ -385,9 +422,12 @@ def validate_four_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
     from datetime import timedelta
     from .mstr_asst_full_day_market_intake import NEW_YORK, _session_close_ms
 
+    scope = FIVE_ASSETS if five else FOUR_ASSETS
+    schema = FIVE_DAILY_SCHEMA if five else FOUR_DAILY_SCHEMA
+    source_id = FIVE_DAILY_SOURCE_ID if five else FOUR_DAILY_SOURCE_ID
     result: dict[str, Any] = {
         "state": "BLOCKED", "scope": "LAST_COMPLETED_RTH_CLOSE_NOT_LIVE_QUOTE",
-        "source_id": FOUR_DAILY_SOURCE_ID, "source_hash": None,
+        "source_id": source_id, "source_hash": None,
         "source_trust": "LOCAL_CAPTURE_CONTRACT_NOT_EXTERNAL_ATTESTATION",
         "raw_hash_basis": "CANONICAL_CAPTURED_VENDOR_BARS_NOT_WIRE_BYTES",
         "currency": "USD", "timezone": "America/New_York",
@@ -405,8 +445,8 @@ def validate_four_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
 
     try:
         require(isinstance(raw, dict), "DAILY_SOURCE_MISSING")
-        require(raw.get("schema_version") == FOUR_DAILY_SCHEMA
-                and raw.get("source_id") == FOUR_DAILY_SOURCE_ID, "DAILY_SOURCE_ID_MISMATCH")
+        require(raw.get("schema_version") == schema
+                and raw.get("source_id") == source_id, "DAILY_SOURCE_ID_MISMATCH")
         require(all(raw.get(k) == v for k, v in AUTHORITY.items()), "DAILY_SOURCE_AUTHORITY_INVALID")
         require(raw.get("proof_hash") == canonical_hash({
             k: v for k, v in raw.items() if k != "proof_hash"}), "DAILY_PROOF_HASH_MISMATCH")
@@ -416,7 +456,7 @@ def validate_four_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
         contract = raw.get("request_contract")
         require(isinstance(contract, dict), "DAILY_REQUEST_CONTRACT_MISSING")
         require(contract.get("price_adjustment_basis") == PRICE_BASIS, "PRICE_ADJUSTMENT_BASIS_UNQUALIFIED")
-        expected = {"assets": list(FOUR_ASSETS), "api_method": "reqHistoricalData",
+        expected = {"assets": list(scope), "api_method": "reqHistoricalData",
                     "duration": "2 M", "bar_size": "1 day", "what_to_show": "TRADES",
                     "use_rth": True, "keep_up_to_date": False,
                     "account_surface": "ABSENT", "order_surface": "ABSENT"}
@@ -450,7 +490,7 @@ def validate_four_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
         required_day = latest_completed(at_ms)
         captured_day = latest_completed(cutoff)
         rows = raw.get("assets")
-        require(isinstance(rows, dict) and not set(rows) - set(FOUR_ASSETS), "DAILY_ASSET_SCOPE_INVALID")
+        require(isinstance(rows, dict) and not set(rows) - set(scope), "DAILY_ASSET_SCOPE_INVALID")
         result.update(source_hash=raw["proof_hash"], observed_at_ms=observed,
                       request_started_at_ms=cutoff, retrieved_at_ms=observed,
                       retrieval_timezone="UTC", evaluated_at_ms=at_ms,
@@ -465,11 +505,15 @@ def validate_four_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
                    "DAILY_CALENDAR_BINDING_MISMATCH", "MARKET_CALENDAR_OUT_OF_RANGE",
                    "NO_COMPLETED_SESSION_IN_CALENDAR", "DAILY_ASSET_SCOPE_INVALID"}
         reason = known if known in allowed else "DAILY_SOURCE_INVALID"
-        result["assets"] = {a: blocked(a, reason) for a in FOUR_ASSETS}
+        result["assets"] = {a: blocked(a, reason) for a in scope}
         return result
 
-    for asset in FOUR_ASSETS:
+    for asset in scope:
         try:
+            if five and asset == "SATS":
+                identity = contract.get("sats_contract")
+                require(isinstance(identity, dict) and identity == SATS_REQUEST_CONTRACT
+                        and type(identity.get("con_id")) is int, "SATS_CONTRACT_IDENTITY_MISMATCH")
             row = rows.get(asset)
             require(isinstance(row, dict), "ASSET_DAILY_SOURCE_MISSING")
             require(row.get("symbol") == asset and row.get("currency") == "USD", "ASSET_SOURCE_BINDING_MISMATCH")
@@ -502,21 +546,23 @@ def validate_four_asset_daily_proof(raw: Any, *, at_ms: int) -> dict[str, Any]:
                 "price_usd": bar["close"], "price_type": "RTH_SESSION_CLOSE",
                 "as_of_ms": close_ms, "session_date": bar["session_date"], "session_state": "COMPLETE",
                 "session_clock": "SCHEDULED_RTH_END_NOT_TRADE_TIMESTAMP",
-                "source_state": bar["source_state"], "source_id": FOUR_DAILY_SOURCE_ID,
+                "source_state": bar["source_state"], "source_id": source_id,
                 "raw_data_hash": row["raw_data_hash"], "price_adjustment_basis": PRICE_BASIS,
                 "observed_at_ms": observed, "request_started_at_ms": cutoff,
                 "calendar_id": calendar["calendar_id"],
-                "source_ref": {"source_id": FOUR_DAILY_SOURCE_ID, "evidence_hash": raw["proof_hash"],
+                "source_ref": {"source_id": source_id, "evidence_hash": raw["proof_hash"],
                                "source_as_of_ms": close_ms},
             }
+            if five and asset == "SATS":
+                result["assets"][asset]["requested_contract"] = deepcopy(SATS_REQUEST_CONTRACT)
         except (ValueError, IbkrMarketHealthSourceError, KeyError, TypeError, OverflowError) as exc:
             reason = str(exc)
-            allowed = {"ASSET_DAILY_SOURCE_MISSING", "ASSET_SOURCE_BINDING_MISMATCH", "ASSET_DAILY_BARS_MISSING",
+            allowed = {"SATS_CONTRACT_IDENTITY_MISMATCH", "ASSET_DAILY_SOURCE_MISSING", "ASSET_SOURCE_BINDING_MISMATCH", "ASSET_DAILY_BARS_MISSING",
                        "ASSET_RAW_HASH_MISMATCH", "ASSET_HISTORY_REQUEST_FAILED", "ASSET_DAILY_DATE_INVALID",
                        "ASSET_FUTURE_BAR", "ASSET_NONTRADING_SESSION", "NO_COMPLETE_EQUITY_SESSION"}
             result["assets"][asset] = blocked(asset, reason if reason in allowed else "ASSET_DAILY_BAR_INVALID")
     count = sum(row["state"] == "VALID" for row in result["assets"].values())
-    result["state"] = "VALID" if count == len(FOUR_ASSETS) else "PARTIAL" if count else "BLOCKED"
+    result["state"] = "VALID" if count == len(scope) else "PARTIAL" if count else "BLOCKED"
     return result
 
 
@@ -1035,13 +1081,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--options-output")
     parser.add_argument("--equity-proof-input")
     parser.add_argument("--strike-count", type=int, default=3)
-    parser.add_argument("--four-asset-prices", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--four-asset-prices", action="store_true")
+    modes.add_argument("--five-asset-prices", action="store_true")
     return parser
 
 
 def main() -> int:
     args = _parser().parse_args()
-    if args.four_asset_prices and (not args.equity_output or args.options_output):
+    if (args.four_asset_prices or args.five_asset_prices) and (not args.equity_output or args.options_output):
         raise IbkrMarketHealthSourceError(
             "--four-asset-prices requires --equity-output and cannot use --options-output"
         )
@@ -1056,6 +1104,7 @@ def main() -> int:
             client_id=args.client_id,
             timeout_seconds=args.timeout_seconds,
             four_asset_prices=args.four_asset_prices,
+            **({"five_asset_prices": True} if args.five_asset_prices else {}),
         )
         write_json_atomic(Path(args.equity_output), proof)
     if args.options_output:
