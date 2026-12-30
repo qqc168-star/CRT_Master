@@ -128,6 +128,29 @@ class FixedIncomeTests(unittest.TestCase):
         self.inputs["income_capital_scenario"] = scenario
         self.assertEqual(self.build()["income_capital_competition"], r)
 
+    def test_sats_only_official_event_enters_pack_without_broker_or_income_inputs(self):
+        from test_strive_capital_fact_adapter import SATS_TERMS
+        from tests.test_daily_evidence_runner import DailyEvidenceRunnerTests
+        from crt_radar.daily_evidence_runner import run_daily_evidence
+        event = official_event("SATA", document="synthetic-sats-only")
+        event["document_evidence_hash"] = sha256(SATS_TERMS.encode()).hexdigest()
+        event["normalized_facts"] = _normalized_official_facts(event, SATS_TERMS.encode(), observed_at_ms=NOW)
+        event["event_hash"] = _hash({k: v for k, v in event.items() if k != "event_hash"})
+        self.assertEqual({f["security_id"] for f in event["normalized_facts"]}, {"SATS"})
+        daily = DailyEvidenceRunnerTests()
+        daily.setUp()
+        with tempfile.TemporaryDirectory() as td:
+            pack = run_daily_evidence(daily.registry, observation_db=Path(td) / "obs.sqlite3",
+                fetch_overrides=daily.overrides, probe_fetcher=lambda _: daily.overrides[daily.probe.source_id],
+                now_ms=NOW, generated_at_ms=NOW, issuer_announcement_wake=wake(event))
+            row = pack["asset_strategy_delta"]["assets"]["SATS"]
+            self.assertEqual(row["role"], "INCOME_ENGINE")
+            self.assertEqual(row["quantitative"]["reported_offering_terms"]["qualification"], "RESEARCH_ONLY")
+            self.assertEqual(row["quantitative"]["current_terms"]["state"], "BLOCKED")
+            self.assertIsNone(row["quantitative"]["shares"])
+            self.assertIsNone(row["quantitative"]["credited"]["net_usd"])
+            self.assertEqual(row["quantitative"]["allocation_authority"], "NOT_APPROVED")
+
     def test_sats_holding_and_offering_terms_do_not_disappear_or_become_current_cash(self):
         from test_strive_capital_fact_adapter import SATS_TERMS
         broker = self.private["profile"]["capital_reconciliation"]["broker_observed"]

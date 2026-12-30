@@ -153,6 +153,38 @@ class TwoLayerReasoningReplayTests(unittest.TestCase):
         self.assertEqual(validated['reasoning_review']['free_prose_reasoning'], 'NOT_YET_PROVEN')
         self.assertEqual(validated['governance'], c.LOCKS)
 
+    def test_five_asset_scopes_include_sats_existing_and_proposed_separately(self):
+        from crt_radar.broker_capital_observation import seal_broker_observation
+        source = deepcopy(self.source)
+        # Synthetic instrument identity/holdings only, never investment evidence.
+        source["instruments"].append({**source["instruments"][0], "asset": "SATS"})
+        broker = deepcopy(source["broker_observation"])
+        broker["holdings"].append({"asset": "SATS", "quantity": 10,
+            "average_cost_usd": 90, "currency": "USD", "security_type": "STK"})
+        source["broker_observation"] = seal_broker_observation(broker)
+        source["qualification"]["observation_hash"] = source["broker_observation"]["observation_hash"]
+        rec = deepcopy(self.rec)
+        rec["items"].extend([
+            item("HOLD", asset="SATS", scope="SATS-existing",
+                 reason="合成既有部位，現行配息未驗證，不能宣稱安全",
+                 blockers=["現行配息與支付能力缺證據"]),
+            item("WAIT", asset="SATS", scope="SATS-addition",
+                 wait_kind="EVIDENCE_BLOCKED", blockers=["現行收益與價格缺證據"])])
+        match_scopes(source, rec)
+        envelope = c.build_envelope(self.payload, source, at_ms=NOW, full_decision=True)
+        response = full_provider_response(rec, envelope)
+        result = c.assess_response(response, envelope, at_ms=NOW)
+        self.assertEqual({row["asset"] for row in result["items"]},
+                         {"MSTR", "ASST", "STRC", "SATA", "SATS"})
+        sats = {row["decision_scope"]: row for row in result["items"] if row["asset"] == "SATS"}
+        self.assertEqual(sats["SATS-existing"]["action"], "HOLD")
+        self.assertEqual(sats["SATS-existing"]["validation_state"], "BLOCKED")
+        self.assertEqual(sats["SATS-addition"]["validation_state"], "VALIDATED_NON_TRADING_WAIT")
+        incomplete = deepcopy(rec)
+        incomplete["items"].pop()
+        with self.assertRaises(ValueError):
+            c.assess_response(full_provider_response(incomplete, envelope), envelope, at_ms=NOW)
+
     def test_missing_scope_btc_security_and_new_output_fields_are_rejected(self):
         for defect in ('missing_scope', 'BTC', 'new_field'):
             rec = deepcopy(self.rec)
