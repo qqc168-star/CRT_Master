@@ -151,15 +151,24 @@ def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
             "evidence_qualification", "source_evidence", "aggregation_role", "amount_precision",
             "net_proceeds_scope", "cost_precision", "cost_scope", "new_common_shares_sold",
             "shares_repurchased", "btc_change", "reported_average_price_usd",
-            "reported_btc_holdings") if k in row}
+            "reported_btc_holdings", "security_id", "reported_shares_sold", "gross_proceeds_scope") if k in row}
         if any(k in item and (not _number(item[k]) or item[k] < 0) for k in (
                 "new_common_shares_sold", "shares_repurchased", "btc_change",
-                "reported_average_price_usd", "reported_btc_holdings")):
+                "reported_average_price_usd", "reported_btc_holdings", "reported_shares_sold")):
             continue
         bucket = groups.setdefault(row["observation_id"], [])
         if item not in bucket:
             bucket.append(item)
-    return [items[0] for _, items in sorted(groups.items()) if len(items) == 1]
+    unique = [items[0] for _, items in sorted(groups.items()) if len(items) == 1]
+    # Same security and exact ATM window may be restated. Until an explicit
+    # correction chain is adjudicated, withhold conflicting amounts/shares.
+    atm = {}
+    for row in unique:
+        if row["destination"] == "ISSUER_REPORTED_GROSS_PROCEEDS":
+            key = (row.get("security_id"), row["period_start_date"], row["period_end_date"])
+            atm.setdefault(key, set()).add((row["amount_usd"], row.get("reported_shares_sold")))
+    return [row for row in unique if row["destination"] != "ISSUER_REPORTED_GROSS_PROCEEDS"
+            or len(atm[(row.get("security_id"), row["period_start_date"], row["period_end_date"])]) == 1]
 
 
 def _numeric(raw: dict, key: str, section: dict, claim: str, *, signed: bool = False) -> float | None:
