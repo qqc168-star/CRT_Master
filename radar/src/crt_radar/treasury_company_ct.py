@@ -151,7 +151,8 @@ def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
             "evidence_qualification", "source_evidence", "aggregation_role", "amount_precision",
             "net_proceeds_scope", "cost_precision", "cost_scope", "new_common_shares_sold",
             "shares_repurchased", "btc_change", "reported_average_price_usd",
-            "reported_btc_holdings", "security_id", "reported_shares_sold", "gross_proceeds_scope") if k in row}
+            "reported_btc_holdings", "security_id", "reported_shares_sold", "gross_proceeds_scope",
+            "corrects_reported_shares_sold") if k in row}
         if any(k in item and (not _number(item[k]) or item[k] < 0) for k in (
                 "new_common_shares_sold", "shares_repurchased", "btc_change",
                 "reported_average_price_usd", "reported_btc_holdings", "reported_shares_sold")):
@@ -163,12 +164,30 @@ def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
     # Same security and exact ATM window may be restated. Until an explicit
     # correction chain is adjudicated, withhold conflicting amounts/shares.
     atm = {}
+    result = []
     for row in unique:
         if row["destination"] == "ISSUER_REPORTED_GROSS_PROCEEDS":
             key = (row.get("security_id"), row["period_start_date"], row["period_end_date"])
-            atm.setdefault(key, set()).add((row["amount_usd"], row.get("reported_shares_sold")))
-    return [row for row in unique if row["destination"] != "ISSUER_REPORTED_GROSS_PROCEEDS"
-            or len(atm[(row.get("security_id"), row["period_start_date"], row["period_end_date"])]) == 1]
+            atm.setdefault(key, []).append(row)
+        else:
+            result.append(row)
+    for rows in atm.values():
+        values = {(r["amount_usd"], r.get("reported_shares_sold")) for r in rows}
+        if len(values) == 1:
+            result.append(min(rows, key=lambda r: (r["disclosure_time"], r["observation_id"])))
+            continue
+        # A later filing is not by itself proof of a correction. Require the
+        # explicit old share count, same proceeds and an unambiguous predecessor.
+        corrections = [r for r in rows if "corrects_reported_shares_sold" in r]
+        if len(corrections) == 1:
+            new = corrections[0]
+            old = [r for r in rows if r is not new]
+            if (old and all(r["disclosure_time"] < new["disclosure_time"]
+                        and r["amount_usd"] == new["amount_usd"]
+                        and r.get("reported_shares_sold") == new["corrects_reported_shares_sold"]
+                        for r in old)):
+                result.append(new)
+    return sorted(result, key=lambda r: r["observation_id"])
 
 
 def _numeric(raw: dict, key: str, section: dict, claim: str, *, signed: bool = False) -> float | None:
