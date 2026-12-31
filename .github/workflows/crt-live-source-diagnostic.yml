@@ -96,6 +96,41 @@ jobs:
                   json.dump(value, f, ensure_ascii=False, allow_nan=False)
           save("source-gate.json", receipt)
           save("evidence-pack.json", pack)
+          # Same immutable public pack, no extra collection or fabricated wake.
+          from crt_radar.gpt_handoff import (
+              _bridge_market_context, run_gpt_handoff_gate,
+              build_full_decision_bridge_payload, expand_bridge_field_names)
+          from crt_radar.plain_language_notice import build_plain_language_notice
+          from crt_radar.btc_tactical_forecast import content_hash
+          original_hash = pack["evidence_pack_hash"]
+          assert content_hash({k:v for k,v in pack.items() if k != "evidence_pack_hash"}) == original_hash
+          projected = _bridge_market_context(pack)
+          def period_rows(context, asset):
+              return context.get("common_equity_health", {}).get("assets", {}).get(asset, {}).get(
+                  "company_health", {}).get("capital_engine", {}).get("reported_period_capital_flows", [])
+          counts = {}
+          for asset in ("MSTR", "ASST"):
+              before, after = period_rows(pack, asset), period_rows(projected, asset)
+              assert before == after, "Period facts lost in market projection: " + asset
+              counts[asset] = len(after)
+          save("offline-market-context.json", projected)
+          handoff = run_gpt_handoff_gate(pack, build_plain_language_notice(pack),
+              ledger_path=root/"offline-handoff-ledger.jsonl", full_decision=True)
+          proof = {"source_evidence_pack_hash": original_hash, "market_projection_counts": counts,
+                   "market_projection_state": "LOSSLESS_PERIOD_FACTS",
+                   "handoff_state": handoff["state"], "full_bridge_state": "NOT_RUN",
+                   "provider_delivery": "NOT_RUN", "q5": "NOT_RUN"}
+          if handoff["state"] == "GPT_HANDOFF_READY":
+              bridge = build_full_decision_bridge_payload(pack, handoff)
+              expanded = expand_bridge_field_names(bridge)
+              for asset in counts:
+                  assert period_rows(projected, asset) == period_rows(expanded["market_context"], asset)
+              save("offline-full-bridge.json", bridge)
+              proof["full_bridge_state"] = "LOSSLESS_PERIOD_FACTS"
+          assert pack["evidence_pack_hash"] == original_hash
+          assert content_hash({k:v for k,v in pack.items() if k != "evidence_pack_hash"}) == original_hash
+          save("offline-bridge-proof.json", proof)
+          print("OFFLINE_BRIDGE_PROOF " + json.dumps(proof, sort_keys=True))
           report, binding = build_same_event_report(pack, receipt, registry,
                   btc_etf_archive=etf_archive, generated_at_ms=int(time.time()*1000))
           save("report.json", report)
@@ -145,6 +180,9 @@ jobs:
           path: |
             radar/diagnostic/source-gate.json
             radar/diagnostic/evidence-pack.json
+            radar/diagnostic/offline-market-context.json
+            radar/diagnostic/offline-bridge-proof.json
+            radar/diagnostic/offline-full-bridge.json
             radar/diagnostic/report.json
             radar/diagnostic/report.md
             radar/diagnostic/observation-index.json
