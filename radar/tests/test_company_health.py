@@ -514,3 +514,36 @@ class CompanyHealthTests(unittest.TestCase):
         out["dimensions"]["per_share_asset_engine"]["direction"] = "IMPROVING"
         with self.assertRaises(ValueError):
             compact_health_dimensions(out)
+
+
+class ReportedPeriodCapitalFlowTests(unittest.TestCase):
+    def test_period_facts_reach_compact_health_without_activation(self):
+        from datetime import datetime, timezone
+        day = datetime.fromtimestamp(T1 / 1000, timezone.utc).date().isoformat()
+        row = dict(issuer_id=ISSUER, claim="PERIOD_CAPITAL_FLOW", observation_id="test:period",
+                   source_ref="synthetic-fixture:period", source="MSTR_COMMON_ISSUANCE",
+                   destination="STRC_REPURCHASE", amount_usd=242600000,
+                   raw_sha256="a"*64, source_evidence={"raw_sha256":"a"*64},
+                   disclosure_time=T1, first_seen_time=T2, retrieval_time=T2,
+                   period_start_date=day, period_end_date=day, period_precision="DATE",
+                   execution_time=None, ct_binding_state="BLOCKED", active_for_calculation=False,
+                   effective_time_precision="PERIOD_ONLY", evidence_qualification="VERIFIED_REPORTED_PERIOD_FACT",
+                   aggregation_role="OVERLAPPING_TOTAL_NOT_ADDITIVE", shares_repurchased=2477886)
+        data = scenario()
+        baseline = health(data)
+        data["source_binding"] = {"observations":[row, deepcopy(row),
+            dict(row, observation_id="future", retrieval_time=T2+1),
+            dict(row, observation_id="wrong-issuer", issuer_id="CIK-0001920406"),
+            dict(row, observation_id="activated", active_for_calculation=True),
+            dict(row, observation_id="invalid-hash", raw_sha256="bad"),
+            dict(row, observation_id="conflict"), dict(row, observation_id="conflict", amount_usd=1)],
+            "blockers":[]}
+        result = health(data)
+        self.assertEqual(result["dimensions"], baseline["dimensions"])
+        self.assertEqual(result["capital_engine"]["current_engine"], baseline["capital_engine"]["current_engine"])
+        compact = compact_health_dimensions(result)["capital_engine"]
+        self.assertEqual(len(compact["reported_period_capital_flows"]), 1)
+        self.assertEqual(compact["reported_period_capital_flows"][0]["amount_usd"], 242600000)
+        self.assertIsNone(compact["reported_period_capital_flows"][0]["execution_time"])
+        self.assertFalse(compact["reported_period_capital_flows"][0]["active_for_calculation"])
+        self.assertEqual(result["action_output"], "NONE")
