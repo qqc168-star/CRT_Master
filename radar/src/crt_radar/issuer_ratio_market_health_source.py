@@ -1422,7 +1422,7 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 raw_sha256=digest, period_precision="DATE", **period,
                 execution_time=None, ct_binding_state="BLOCKED", active_for_calculation=False,
                 reason="PERIOD_AGGREGATE_EXECUTION_TIME_UNRESOLVED", **effects)
-            if asset == "MSTR":
+            if asset in {"MSTR", "ASST"}:
                 row.update(effective_time_precision="PERIOD_ONLY",
                     evidence_qualification="VERIFIED_REPORTED_PERIOD_FACT" if len(periods) == 1 else "BLOCKED_PERIOD_SCOPE",
                     source_evidence={"raw_sha256": digest,
@@ -1439,6 +1439,64 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 for field in ("usd_cash_usd", "usd_reserve_usd") if field in values}
             return row
         if asset == "ASST":
+            # Keep the ATM disclosure window distinct from the BTC window.
+            from .issuer_disclosure_tables import _Tables, _date, _number
+            window_pattern = (r"gross proceeds, before sales agent commissions, from sales under the Company[’']s "
+                              r"at-the-market offering programs after 4:00\s*pm EST on (.*?) through 4:00\s*pm EST on (.*?20\d{2})")
+            windows = list(re.finditer(window_pattern, text, re.I))
+            if len(windows) == 1:
+                start, end = (_date(windows[0][i]) for i in (1, 2))
+                parser = _Tables()
+                parser.feed(raw.decode("utf-8", errors="replace"))
+                tables = []
+                for table in parser.tables:
+                    for header in table["rows"]:
+                        shares_cols = [(a,b) for a,b,t in header if t.lower() == "shares sold"]
+                        gross_cols = [(a,b) for a,b,t in header if t.lower() == "gross proceeds (in thousands)"]
+                        if not table["invalid"] and len(shares_cols) == len(gross_cols) == 1:
+                            tables.append((table, shares_cols[0], gross_cols[0]))
+                if start and end and start <= end and len(tables) == 1:
+                    end_ms = int(datetime.fromisoformat(end).replace(tzinfo=timezone.utc).timestamp()*1000)
+                    table, shares_col, gross_col = tables[0]
+                    securities = {"Class A common stock":"ASST", "SATA Stock":"SATA", "SATS Stock":"SATS"}
+                    candidates = {}
+                    for row in table["rows"]:
+                        labels = [securities[t] for a,b,t in row if t in securities and b <= shares_col[0]]
+                        if len(labels) != 1:
+                            continue
+                        shares, proceeds = _number(row, *shares_col), _number(row, *gross_col)
+                        # Missing cells remain missing; do not assume a dash is zero.
+                        if shares is None or proceeds is None or not float(shares).is_integer():
+                            continue
+                        candidates.setdefault(labels[0], []).append((shares, proceeds))
+                    if end_ms <= disclosed:
+                        for security, values in candidates.items():
+                            if len(values) != 1:
+                                continue
+                            shares, proceeds = values[0]
+                            out["source_binding"]["observations"].append(dict(
+                                issuer_id=ISSUERS[asset], source_ref=ref, claim="PERIOD_CAPITAL_FLOW",
+                                observation_id=accession+":atm-"+security, source=security+"_ISSUANCE",
+                                destination="ISSUER_REPORTED_GROSS_PROCEEDS", amount_usd=proceeds*1000,
+                                reported_shares_sold=shares, security_id=security,
+                                disclosure_time=disclosed, first_seen_time=retrieved, retrieval_time=retrieved,
+                                raw_sha256=digest, source_evidence={"raw_sha256":digest},
+                                period_start_date=start, period_end_date=end,
+                                period_precision="DATE", effective_time_precision="PERIOD_ONLY", execution_time=None,
+                                evidence_qualification="VERIFIED_REPORTED_PERIOD_FACT", ct_binding_state="BLOCKED",
+                                active_for_calculation=False, amount_precision="ISSUER_ROUNDED_USD_THOUSANDS",
+                                gross_proceeds_scope="BEFORE_SALES_AGENT_COMMISSIONS",
+                                aggregation_role="REPORTED_PERIOD_NOT_ADDITIVE_WITH_REVISIONS"))
+            # The reported BTC total is independent of the diluted share basis.
+            # Do not treat an earlier included settlement as another purchase.
+            purchase = re.search(r"Strive purchased ([\d,]+(?:\.\d+)?) bitcoin(?: \([^)]*\))? at an average price of approximately \$([\d,]+(?:\.\d+)?) per bitcoin, inclusive of fees and expenses", text)
+            if purchase and len(periods) == 1:
+                count, price = _scale(purchase[1]), _scale(purchase[2])
+                period_fact("btc-purchase-reported", "FUNDING_SOURCE_UNRESOLVED", "BTC_PURCHASE",
+                    count*price, btc_change=count, reported_average_price_usd=price,
+                    cost_precision="APPROXIMATE_QUANTITY_TIMES_ROUNDED_AVERAGE",
+                    cost_scope="INCLUDES_FEES_AND_EXPENSES",
+                    aggregation_role="OVERLAPPING_TOTAL_NOT_ADDITIVE")
             settled = _reported_strive_settled_btc(text, disclosed=disclosed)
             if settled and parent_evidence is None:
                 out['source_binding']['observations'].append(dict(
