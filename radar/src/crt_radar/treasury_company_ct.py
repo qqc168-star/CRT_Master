@@ -102,6 +102,66 @@ def _metadata(raw: Any, section: dict, claim: str, issuer: str, as_of: int,
             "source_semantic": {key: semantic[key] for key in ("identity", "version", "effective_from", "effective_to")}}
 
 
+def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
+    """Research-only reported period facts, not CT execution events.
+
+    The archive parser establishes source binding. Recheck the actual
+    visibility clocks and exact period, without inventing an effective time.
+    Never sum totals/components or conflicting revisions.
+    """
+    from datetime import date, datetime, timezone
+    import re
+
+    if not isinstance(observations, list) or not _time(as_of_ms):
+        return []
+    groups = {}
+    for row in observations:
+        if not isinstance(row, dict) or row.get("claim") != "PERIOD_CAPITAL_FLOW":
+            continue
+        if (row.get("issuer_id") != issuer_id
+                or row.get("active_for_calculation") is not False
+                or row.get("execution_time") is not None
+                or row.get("ct_binding_state") != "BLOCKED"
+                or row.get("evidence_qualification") != "VERIFIED_REPORTED_PERIOD_FACT"
+                or row.get("effective_time_precision") != "PERIOD_ONLY"
+                or row.get("period_precision") != "DATE"):
+            continue
+        clocks = [row.get(k) for k in ("disclosure_time", "first_seen_time", "retrieval_time")]
+        if not all(_time(t) for t in clocks) or not clocks[0] <= clocks[1] <= clocks[2] <= as_of_ms:
+            continue
+        try:
+            start, end = (date.fromisoformat(row[k]) for k in ("period_start_date", "period_end_date"))
+            if start > end or end > datetime.fromtimestamp(clocks[0] / 1000, timezone.utc).date():
+                continue
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        digest = row.get("raw_sha256")
+        evidence = row.get("source_evidence")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not isinstance(evidence, dict) or evidence.get("raw_sha256") != digest
+                or not all(_text(row.get(k)) for k in ("source_ref", "observation_id", "source", "destination"))
+                or not _number(row.get("amount_usd")) or row["amount_usd"] < 0):
+            continue
+        # Preserve source, amount and aggregation role; no calculated impact.
+        item = {k: deepcopy(row[k]) for k in (
+            "issuer_id", "source_ref", "claim", "observation_id", "source", "destination",
+            "amount_usd", "disclosure_time", "first_seen_time", "retrieval_time", "raw_sha256",
+            "period_precision", "period_start_date", "period_end_date", "execution_time",
+            "ct_binding_state", "active_for_calculation", "effective_time_precision",
+            "evidence_qualification", "source_evidence", "aggregation_role", "amount_precision",
+            "net_proceeds_scope", "cost_precision", "cost_scope", "new_common_shares_sold",
+            "shares_repurchased", "btc_change", "reported_average_price_usd",
+            "reported_btc_holdings") if k in row}
+        if any(k in item and (not _number(item[k]) or item[k] < 0) for k in (
+                "new_common_shares_sold", "shares_repurchased", "btc_change",
+                "reported_average_price_usd", "reported_btc_holdings")):
+            continue
+        bucket = groups.setdefault(row["observation_id"], [])
+        if item not in bucket:
+            bucket.append(item)
+    return [items[0] for _, items in sorted(groups.items()) if len(items) == 1]
+
+
 def _numeric(raw: dict, key: str, section: dict, claim: str, *, signed: bool = False) -> float | None:
     value = raw.get(key)
     if not _number(value) or (not signed and value < 0):
@@ -610,6 +670,9 @@ def build_treasury_company_ct(*, issuer_id: str, as_of_ms: int,
                 facts.append(deepcopy(fact))
         if facts:
             organs["funding_engine"]["reported_financing_facts"] = facts
+        period_facts = reported_period_capital_flows(observations, issuer_id=issuer_id, as_of_ms=as_of_ms)
+        if period_facts:
+            organs["funding_engine"]["reported_period_capital_flows"] = period_facts
         if organs["funding_engine"]["state"] == "AVAILABLE" and organs["funding_engine"]["blockers"]:
             organs["funding_engine"]["state"] = "PARTIAL"
     if preferred_funding_events is not None:
