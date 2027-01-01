@@ -1481,13 +1481,19 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                             shares, proceeds = values[0]
                             correction = re.search(r'number of shares of Class A common stock was incorrectly reported as ([\d,]+)\. The correct number of shares sold is ([\d,]+)\.', text, re.I)
                             correction_fields = {}
-                            if security == "ASST" and correction and _scale(correction[2]) == shares and "corrected table" in text.lower() and "Original Report" in text:
-                                correction_fields = dict(corrects_reported_shares_sold=_scale(correction[1]))
+                            original_date = re.search(r'originally filed with the Securities and Exchange Commission on (.*?) \(the ["“]Original Report["”]\)', text, re.I)
+                            if (security == "ASST" and item.get("form") == "8-K/A"
+                                    and correction and _scale(correction[2]) == shares
+                                    and "corrected table" in text.lower() and original_date
+                                    and _date(original_date[1])):
+                                correction_fields = dict(corrects_reported_shares_sold=_scale(correction[1]),
+                                    corrects_original_filing_date=_date(original_date[1]))
                             out["source_binding"]["observations"].append(dict(
                                 issuer_id=ISSUERS[asset], source_ref=ref, claim="PERIOD_CAPITAL_FLOW",
                                 observation_id=accession+":atm-"+security, source=security+"_ISSUANCE",
                                 destination="ISSUER_REPORTED_GROSS_PROCEEDS", amount_usd=proceeds*1000,
                                 reported_shares_sold=shares, security_id=security,
+                                reported_filing_form=item.get("form"),
                                 disclosure_time=disclosed, first_seen_time=retrieved, retrieval_time=retrieved,
                                 raw_sha256=digest, source_evidence={"raw_sha256":digest},
                                 period_start_date=start, period_end_date=end,
