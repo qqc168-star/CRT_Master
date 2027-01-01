@@ -547,3 +547,53 @@ class ReportedPeriodCapitalFlowTests(unittest.TestCase):
         self.assertIsNone(compact["reported_period_capital_flows"][0]["execution_time"])
         self.assertFalse(compact["reported_period_capital_flows"][0]["active_for_calculation"])
         self.assertEqual(result["action_output"], "NONE")
+
+    def test_asst_revision_keeps_original_stock_flow_discrepancy(self):
+        from crt_radar.treasury_company_ct import reported_period_capital_flows
+        issuer = "CIK-0001920406"
+        # A25 disclosed values; synthetic local visibility clocks, not PIT proof.
+        old = dict(issuer_id=issuer, claim="PERIOD_CAPITAL_FLOW",
+            observation_id="original:atm-ASST", source_ref="fixture:original",
+            source="ASST_ISSUANCE", destination="ISSUER_REPORTED_GROSS_PROCEEDS",
+            security_id="ASST", amount_usd=2422000, reported_shares_sold=2421749,
+            reported_filing_form="8-K", raw_sha256="a"*64,
+            source_evidence={"raw_sha256":"a"*64}, disclosure_time=1796648370000,
+            first_seen_time=1796648370001, retrieval_time=1796648370001,
+            period_start_date="2026-11-27", period_end_date="2026-12-04",
+            period_precision="DATE", execution_time=None, ct_binding_state="BLOCKED",
+            active_for_calculation=False, effective_time_precision="PERIOD_ONLY",
+            evidence_qualification="VERIFIED_REPORTED_PERIOD_FACT")
+        amended = dict(old, observation_id="amended:atm-ASST", source_ref="fixture:amendment",
+            raw_sha256="b"*64, source_evidence={"raw_sha256":"b"*64},
+            disclosure_time=1796668794000, first_seen_time=1796668794001,
+            retrieval_time=1796668794001, reported_shares_sold=157300,
+            reported_filing_form="8-K/A", corrects_reported_shares_sold=2421749,
+            corrects_original_filing_date="2026-12-07")
+        snaps = [dict(issuer_id=issuer, source_ref=old["source_ref"],
+            claim="REPORTED_CAPITAL_STRUCTURE_SNAPSHOT", verification_state="VALIDATED",
+            snapshot_kind="COMPARISON_TABLE", active_for_calculation=False,
+            basic_share_basis="REPORTED_EFFECTIVE_COMMON_SHARES_NOT_WEIGHTED_AVERAGE",
+            share_settlement_scope="INCLUDES_SOLD_NOT_YET_ISSUED_SHARES",
+            source_evidence=old["source_evidence"], disclosure_time=old["disclosure_time"],
+            first_seen_time=old["first_seen_time"], retrieval_time=old["retrieval_time"],
+            reported_date=day, reported_fields={"basic_shares": n}, field_conflicts=[])
+            for day,n in (("2026-11-27",127696635),("2026-12-04",127853935))]
+        def project(rows, cutoff=1796668794001):
+            return reported_period_capital_flows(rows, issuer_id=issuer, as_of_ms=cutoff)
+        before = project([old, amended, *snaps], 1796648370001)
+        self.assertEqual(len(before), 1)
+        self.assertEqual(before[0]["reported_shares_sold"], 2421749)
+        self.assertEqual(before[0]["share_stock_flow_check"]["unexplained_net_share_change"], -2264449)
+        self.assertEqual(before[0]["share_stock_flow_check"]["state"], "UNEXPLAINED_STOCK_FLOW_DIFFERENCE")
+        after = project([old, amended, *snaps])
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["reported_shares_sold"], 157300)
+        self.assertEqual(after[0]["share_stock_flow_check"]["state"], "ARITHMETIC_MATCH_NOT_CAUSAL_PROOF")
+        self.assertEqual(after[0]["revision_predecessor"], before[0])
+        self.assertEqual(project(after), after)
+        self.assertFalse(after[0]["active_for_calculation"])
+        self.assertEqual(project([amended]), [])
+        self.assertEqual(project([old, dict(amended, corrects_original_filing_date="2026-12-06")]), [])
+        self.assertEqual(project([old, dict(amended, amount_usd=1)]), [])
+        self.assertEqual(project([old, amended, dict(old, observation_id="ambiguous-original")]), [])
+        self.assertNotIn("share_stock_flow_check", project([old, *[dict(s, source_ref="wrong") for s in snaps]])[0])
