@@ -102,6 +102,166 @@ def _metadata(raw: Any, section: dict, claim: str, issuer: str, as_of: int,
             "source_semantic": {key: semantic[key] for key in ("identity", "version", "effective_from", "effective_to")}}
 
 
+def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
+    """Research-only reported period facts, not CT execution events.
+
+    The archive parser establishes source binding. Recheck the actual
+    visibility clocks and exact period, without inventing an effective time.
+    Never sum totals/components or conflicting revisions.
+    """
+    from datetime import date, datetime, timezone
+    import re
+
+    if not isinstance(observations, list) or not _time(as_of_ms):
+        return []
+    groups = {}
+    def share_check(row):
+        # Compare like-for-like effective common share stock and reported ATM
+        # flow from the same filing and exact dates. A discrepancy is a question,
+        # not proof of an error or a claim that all share changes are ATM sales.
+        if row.get("security_id") != "ASST":
+            return None
+        basis = row.get("share_stock_flow_check")
+        if not isinstance(basis, dict):
+            points = {}
+            for snap in observations:
+                if (not isinstance(snap, dict)
+                        or snap.get("claim") != "REPORTED_CAPITAL_STRUCTURE_SNAPSHOT"
+                        or snap.get("issuer_id") != issuer_id
+                        or snap.get("source_ref") != row["source_ref"]
+                        or snap.get("verification_state") != "VALIDATED"
+                        or snap.get("snapshot_kind") != "COMPARISON_TABLE"
+                        or snap.get("basic_share_basis") != "REPORTED_EFFECTIVE_COMMON_SHARES_NOT_WEIGHTED_AVERAGE"
+                        or snap.get("share_settlement_scope") != "INCLUDES_SOLD_NOT_YET_ISSUED_SHARES"
+                        or snap.get("active_for_calculation") is not False
+                        or "basic_shares" in snap.get("field_conflicts", [])
+                        or (snap.get("source_evidence") or {}).get("raw_sha256") != row["raw_sha256"]
+                        or any(snap.get(k) != row[k] for k in
+                               ("disclosure_time", "first_seen_time", "retrieval_time"))):
+                    continue
+                day = snap.get("reported_date")
+                fields = snap.get("reported_fields")
+                if day in (row["period_start_date"], row["period_end_date"]) and isinstance(fields, dict):
+                    v = fields.get("basic_shares")
+                    if _number(v) and v > 0 and float(v).is_integer():
+                        points.setdefault(day, set()).add(v)
+            a, b = (points.get(row[k], set()) for k in ("period_start_date", "period_end_date"))
+            if len(a) != 1 or len(b) != 1 or row["period_start_date"] == row["period_end_date"]:
+                return None
+            basis = {"previous_basic_shares": next(iter(a)), "current_basic_shares": next(iter(b))}
+        a, b, n = (basis.get("previous_basic_shares"), basis.get("current_basic_shares"),
+                   row.get("reported_shares_sold"))
+        if not all(_number(v) and float(v).is_integer() for v in (a,b,n)) or min(a,b) <= 0 or n < 0:
+            return None
+        return {"previous_basic_shares": a, "current_basic_shares": b,
+                "net_basic_share_change": b-a, "unexplained_net_share_change": b-a-n,
+                "state": "ARITHMETIC_MATCH_NOT_CAUSAL_PROOF" if b-a == n else
+                         "UNEXPLAINED_STOCK_FLOW_DIFFERENCE",
+                "limitation": "OTHER_SHARE_CHANGES_NOT_RECONCILED_RESEARCH_ONLY"}
+    for row in observations:
+        if not isinstance(row, dict) or row.get("claim") != "PERIOD_CAPITAL_FLOW":
+            continue
+        if (row.get("issuer_id") != issuer_id
+                or row.get("active_for_calculation") is not False
+                or row.get("execution_time") is not None
+                or row.get("ct_binding_state") != "BLOCKED"
+                or row.get("evidence_qualification") != "VERIFIED_REPORTED_PERIOD_FACT"
+                or row.get("effective_time_precision") != "PERIOD_ONLY"
+                or row.get("period_precision") != "DATE"):
+            continue
+        clocks = [row.get(k) for k in ("disclosure_time", "first_seen_time", "retrieval_time")]
+        if not all(_time(t) for t in clocks) or not clocks[0] <= clocks[1] <= clocks[2] <= as_of_ms:
+            continue
+        try:
+            start, end = (date.fromisoformat(row[k]) for k in ("period_start_date", "period_end_date"))
+            if start > end or end > datetime.fromtimestamp(clocks[0] / 1000, timezone.utc).date():
+                continue
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        digest = row.get("raw_sha256")
+        evidence = row.get("source_evidence")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not isinstance(evidence, dict) or evidence.get("raw_sha256") != digest
+                or not all(_text(row.get(k)) for k in ("source_ref", "observation_id", "source", "destination"))
+                or not _number(row.get("amount_usd")) or row["amount_usd"] < 0):
+            continue
+        # Preserve source, amount and aggregation role; no calculated impact.
+        item = {k: deepcopy(row[k]) for k in (
+            "issuer_id", "source_ref", "claim", "observation_id", "source", "destination",
+            "amount_usd", "disclosure_time", "first_seen_time", "retrieval_time", "raw_sha256",
+            "period_precision", "period_start_date", "period_end_date", "execution_time",
+            "ct_binding_state", "active_for_calculation", "effective_time_precision",
+            "evidence_qualification", "source_evidence", "aggregation_role", "amount_precision",
+            "net_proceeds_scope", "cost_precision", "cost_scope", "new_common_shares_sold",
+            "shares_repurchased", "btc_change", "reported_average_price_usd",
+            "reported_btc_holdings", "security_id", "reported_shares_sold", "gross_proceeds_scope",
+            "corrects_reported_shares_sold", "reported_filing_form", "corrects_original_filing_date") if k in row}
+        if any(k in item and (not _number(item[k]) or item[k] < 0) for k in (
+                "new_common_shares_sold", "shares_repurchased", "btc_change",
+                "reported_average_price_usd", "reported_btc_holdings", "reported_shares_sold")):
+            continue
+        check = share_check(row)
+        if check is not None:
+            item["share_stock_flow_check"] = check
+        if isinstance(row.get("revision_predecessor"), dict):
+            # Revalidate the retained predecessor on compact re-projection.
+            predecessor = row["revision_predecessor"]
+            if "revision_predecessor" not in predecessor and predecessor.get("reported_filing_form") == "8-K":
+                verified = reported_period_capital_flows([predecessor], issuer_id=issuer_id, as_of_ms=as_of_ms)
+                if len(verified) == 1:
+                    item["revision_predecessor"] = verified[0]
+        bucket = groups.setdefault(row["observation_id"], [])
+        if item not in bucket:
+            bucket.append(item)
+    unique = [items[0] for _, items in sorted(groups.items()) if len(items) == 1]
+    # Same security and exact ATM window may be restated. Until an explicit
+    # correction chain is adjudicated, withhold conflicting amounts/shares.
+    atm = {}
+    result = []
+    for row in unique:
+        if row["destination"] == "ISSUER_REPORTED_GROSS_PROCEEDS":
+            key = (row.get("security_id"), row["period_start_date"], row["period_end_date"])
+            atm.setdefault(key, []).append(row)
+        else:
+            result.append(row)
+    for rows in atm.values():
+        values = {(r["amount_usd"], r.get("reported_shares_sold")) for r in rows}
+        corrections = [r for r in rows if r.get("reported_filing_form") == "8-K/A"
+                       or "corrects_reported_shares_sold" in r]
+        if not corrections and len(values) == 1:
+            result.append(min(rows, key=lambda r: (r["disclosure_time"], r["observation_id"])))
+            continue
+        # Require one explicit amendment and one unambiguous original, even
+        # when the corrected observation is passed through a second projection.
+        if len(corrections) == 1:
+            from zoneinfo import ZoneInfo
+            new = corrections[0]
+            old = [r for r in rows if r is not new]
+            if not old and isinstance(new.get("revision_predecessor"), dict):
+                old = [new["revision_predecessor"]]
+            if len(old) != 1:
+                continue
+            prior = old[0]
+            if (new.get("reported_filing_form") == "8-K/A"
+                    and prior.get("reported_filing_form") == "8-K"
+                    and prior["source_ref"] != new["source_ref"]
+                    and prior["raw_sha256"] != new["raw_sha256"]
+                    and all(prior.get(k) == new.get(k) for k in
+                            ("security_id", "period_start_date", "period_end_date", "destination", "amount_usd"))
+                    and prior["disclosure_time"] < new["disclosure_time"]
+                    and datetime.fromtimestamp(prior["disclosure_time"]/1000, ZoneInfo("America/New_York")).date().isoformat()
+                        == new.get("corrects_original_filing_date")
+                    and prior.get("reported_shares_sold") == new.get("corrects_reported_shares_sold")
+                    and _number(new.get("corrects_reported_shares_sold"))):
+                new["revision_predecessor"] = prior
+                if prior.get("share_stock_flow_check"):
+                    # Re-evaluate the same reported stock pair against the corrected flow.
+                    new["share_stock_flow_check"] = share_check(dict(new,
+                        share_stock_flow_check=prior["share_stock_flow_check"]))
+                result.append(new)
+    return sorted(result, key=lambda r: r["observation_id"])
+
+
 def _numeric(raw: dict, key: str, section: dict, claim: str, *, signed: bool = False) -> float | None:
     value = raw.get(key)
     if not _number(value) or (not signed and value < 0):
@@ -610,6 +770,9 @@ def build_treasury_company_ct(*, issuer_id: str, as_of_ms: int,
                 facts.append(deepcopy(fact))
         if facts:
             organs["funding_engine"]["reported_financing_facts"] = facts
+        period_facts = reported_period_capital_flows(observations, issuer_id=issuer_id, as_of_ms=as_of_ms)
+        if period_facts:
+            organs["funding_engine"]["reported_period_capital_flows"] = period_facts
         if organs["funding_engine"]["state"] == "AVAILABLE" and organs["funding_engine"]["blockers"]:
             organs["funding_engine"]["state"] = "PARTIAL"
     if preferred_funding_events is not None:

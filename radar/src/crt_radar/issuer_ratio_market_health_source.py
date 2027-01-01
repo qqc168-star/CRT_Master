@@ -1422,7 +1422,7 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 raw_sha256=digest, period_precision="DATE", **period,
                 execution_time=None, ct_binding_state="BLOCKED", active_for_calculation=False,
                 reason="PERIOD_AGGREGATE_EXECUTION_TIME_UNRESOLVED", **effects)
-            if asset == "MSTR":
+            if asset in {"MSTR", "ASST"}:
                 row.update(effective_time_precision="PERIOD_ONLY",
                     evidence_qualification="VERIFIED_REPORTED_PERIOD_FACT" if len(periods) == 1 else "BLOCKED_PERIOD_SCOPE",
                     source_evidence={"raw_sha256": digest,
@@ -1439,6 +1439,79 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 for field in ("usd_cash_usd", "usd_reserve_usd") if field in values}
             return row
         if asset == "ASST":
+            # Keep the ATM disclosure window distinct from the BTC window.
+            from .issuer_disclosure_tables import _Tables, _date, _number
+            window_pattern = (r"gross proceeds, before sales agent commissions, from sales under the Company[’']s "
+                              r"at-the-market offering programs after 4:00\s*pm EST on (.*?) through 4:00\s*pm EST on (.*?20\d{2})")
+            windows = list(re.finditer(window_pattern, text, re.I))
+            if len(windows) == 1:
+                start, end = (_date(windows[0][i]) for i in (1, 2))
+                parser = _Tables()
+                parser.feed(raw.decode("utf-8", errors="replace"))
+                tables = []
+                for table in parser.tables:
+                    for header in table["rows"]:
+                        shares_cols = [(a,b) for a,b,t in header if t.lower() == "shares sold"]
+                        gross_cols = [(a,b) for a,b,t in header if t.lower() == "gross proceeds (in thousands)"]
+                        if not table["invalid"] and len(shares_cols) == len(gross_cols) == 1:
+                            tables.append((table, shares_cols[0], gross_cols[0]))
+                if start and end and start <= end and len(tables) == 1:
+                    end_ms = int(datetime.fromisoformat(end).replace(tzinfo=timezone.utc).timestamp()*1000)
+                    table, shares_col, gross_col = tables[0]
+                    securities = {"Class A common stock":"ASST", "SATA Stock":"SATA", "SATS Stock":"SATS"}
+                    candidates = {}
+                    for row in table["rows"]:
+                        labels = [securities[t] for a,b,t in row if t in securities and b <= shares_col[0]]
+                        if len(labels) != 1:
+                            continue
+                        shares, proceeds = _number(row, *shares_col), _number(row, *gross_col)
+                        # Only paired explicit no-sales marks in this ATM table imply zero.
+                        if shares is None and proceeds is None:
+                            cells = [" ".join(t for a,b,t in row if a >= col[0] and b <= col[1]).replace("$", "").strip()
+                                     for col in (shares_col, gross_col)]
+                            if all(cell in {"—", "–", "-"} for cell in cells):
+                                shares = proceeds = 0.0
+                        if shares is None or proceeds is None or not float(shares).is_integer():
+                            continue
+                        candidates.setdefault(labels[0], []).append((shares, proceeds))
+                    if end_ms <= disclosed:
+                        for security, values in candidates.items():
+                            if len(values) != 1:
+                                continue
+                            shares, proceeds = values[0]
+                            correction = re.search(r'number of shares of Class A common stock was incorrectly reported as ([\d,]+)\. The correct number of shares sold is ([\d,]+)\.', text, re.I)
+                            correction_fields = {}
+                            original_date = re.search(r'originally filed with the Securities and Exchange Commission on (.*?) \(the ["“]Original Report["”]\)', text, re.I)
+                            if (security == "ASST" and item.get("form") == "8-K/A"
+                                    and correction and _scale(correction[2]) == shares
+                                    and "corrected table" in text.lower() and original_date
+                                    and _date(original_date[1])):
+                                correction_fields = dict(corrects_reported_shares_sold=_scale(correction[1]),
+                                    corrects_original_filing_date=_date(original_date[1]))
+                            out["source_binding"]["observations"].append(dict(
+                                issuer_id=ISSUERS[asset], source_ref=ref, claim="PERIOD_CAPITAL_FLOW",
+                                observation_id=accession+":atm-"+security, source=security+"_ISSUANCE",
+                                destination="ISSUER_REPORTED_GROSS_PROCEEDS", amount_usd=proceeds*1000,
+                                reported_shares_sold=shares, security_id=security,
+                                reported_filing_form=item.get("form"),
+                                disclosure_time=disclosed, first_seen_time=retrieved, retrieval_time=retrieved,
+                                raw_sha256=digest, source_evidence={"raw_sha256":digest},
+                                period_start_date=start, period_end_date=end,
+                                period_precision="DATE", effective_time_precision="PERIOD_ONLY", execution_time=None,
+                                evidence_qualification="VERIFIED_REPORTED_PERIOD_FACT", ct_binding_state="BLOCKED",
+                                active_for_calculation=False, amount_precision="ISSUER_ROUNDED_USD_THOUSANDS",
+                                gross_proceeds_scope="BEFORE_SALES_AGENT_COMMISSIONS",
+                                aggregation_role="REPORTED_PERIOD_NOT_ADDITIVE_WITH_REVISIONS", **correction_fields))
+            # The reported BTC total is independent of the diluted share basis.
+            # Do not treat an earlier included settlement as another purchase.
+            purchase = re.search(r"Strive purchased ([\d,]+(?:\.\d+)?) bitcoin(?: \([^)]*\))? at an average price of approximately \$([\d,]+(?:\.\d+)?) per bitcoin, inclusive of fees and expenses", text)
+            if purchase and len(periods) == 1:
+                count, price = _scale(purchase[1]), _scale(purchase[2])
+                period_fact("btc-purchase-reported", "FUNDING_SOURCE_UNRESOLVED", "BTC_PURCHASE",
+                    count*price, btc_change=count, reported_average_price_usd=price,
+                    cost_precision="APPROXIMATE_QUANTITY_TIMES_ROUNDED_AVERAGE",
+                    cost_scope="INCLUDES_FEES_AND_EXPENSES",
+                    aggregation_role="OVERLAPPING_TOTAL_NOT_ADDITIVE")
             settled = _reported_strive_settled_btc(text, disclosed=disclosed)
             if settled and parent_evidence is None:
                 out['source_binding']['observations'].append(dict(
@@ -1577,6 +1650,13 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 if len(values) > 1:
                     block(asset, key, "CONFLICTING_REPORTED_PERIOD_AMOUNT")
                 return next(iter(values)) if len(values) == 1 else None
+            for payment_key, payment_destination, payment_noun in (
+                    ("preferred-dividends-paid", "PREFERRED_DIVIDENDS_PAID", "dividends on its preferred stock"),
+                    ("convertible-interest-paid", "CONVERTIBLE_INTEREST_PAID", "interest on its convertible notes")):
+                paid = amount_for(payment_key, [r"\$([\d.]+) million of the USD Reserve to fund the payment of " + payment_noun])
+                if paid is not None:
+                    period_fact(payment_key, "USD_RESERVE", payment_destination, paid,
+                        aggregation_role="REPORTED_PAYMENT_NOT_ANNUAL_RUN_RATE")
             atm_uses = []
             for key, destination, noun in (("btc-purchase", "BTC_PURCHASE", "bitcoin purchases"),
                                           ("strc-repurchase-common-funded", "STRC_REPURCHASE", "repurchases of STRC Stock")):
@@ -1626,7 +1706,7 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                 if len(matches) > 1:
                     block(asset, claim, "ISSUER_PERIOD_ROW_AMBIGUOUS")
                 return matches[0] if len(matches) == 1 else None
-            issuance = single_row("common_issuance", r"MSTR Stock ([\d,]+) \$ - \$ ([\d.]+)(?: \(3\))? \$ ([\d,.]+)",
+            issuance = single_row("common_issuance", r"MSTR Stock ([\d,]+) \$ - \$ ([\d.]+)(?: \(\d+\))? \$ ([\d,.]+)",
                 table_rows("common_issuance", ("During Period", "Shares Sold", "Net Proceeds (in millions)")))
             if issuance:
                 period_fact("common-issuance", "MSTR_COMMON_ISSUANCE", "ISSUER_REPORTED_NET_PROCEEDS",
@@ -1645,7 +1725,7 @@ def build_archived_issuer_ct_inputs(archive: str | Path, *, as_of_ms: int) -> di
                     cost_precision="ISSUER_ROUNDED_USD_MILLIONS",
                     cost_scope="INCLUDES_FEES_AND_EXPENSES" if "prices are inclusive of fees and expenses" in text else "UNRESOLVED",
                     aggregation_role="OVERLAPPING_TOTAL_NOT_ADDITIVE")
-            repurchase = single_row("strc_repurchase_total", r"STRC Stock(?: \(1\))? ([\d,]+) \$ ([\d.]+)",
+            repurchase = single_row("strc_repurchase_total", r"STRC Stock(?: \(\d+\))? ([\d,]+) \$ ([\d.]+)",
                 table_rows("strc_repurchase_total", ("During Period", "Shares Repurchased", "Aggregate Purchase Price (in millions)")))
             if repurchase:
                 period_fact("strc-repurchase-total", "FUNDING_SOURCE_UNRESOLVED", "STRC_REPURCHASE",

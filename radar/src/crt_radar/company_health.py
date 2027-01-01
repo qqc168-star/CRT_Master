@@ -6,7 +6,7 @@ import json
 import math
 from copy import deepcopy
 
-from .treasury_company_ct import validate_pit_replay
+from .treasury_company_ct import validate_pit_replay, reported_period_capital_flows
 
 DIMENSIONS = (
     "per_share_asset_engine", "common_capital_efficiency",
@@ -245,6 +245,11 @@ def build_health_dimensions(*, organs, issuer_id, as_of_ms, residual_change=None
     attribution = funding.get("preferred_funding_attribution")
     if funding.get("reported_financing_facts"):
         migration["reported_financing_facts"] = [deepcopy(r) for r in funding["reported_financing_facts"] if valid(r)]
+    period_facts = reported_period_capital_flows(funding.get("reported_period_capital_flows"),
+                                                 issuer_id=issuer_id, as_of_ms=as_of_ms)
+    if period_facts:
+        migration["reported_period_capital_flows"] = period_facts
+        migration["period_capital_flow_limitation"] = "RESEARCH_ONLY_NO_SUM_OF_TOTALS_COMPONENTS_OR_REVISIONS_NO_EXECUTION_TIME"
     if isinstance(attribution, dict):
         migration["funding_lifecycle"] = [deepcopy(r) for r in attribution.get("events", []) if valid(r)]
     windows = burden.get("fixed_obligation_windows")
@@ -307,6 +312,9 @@ def compact_health_dimensions(context):
             for e in engine["funding_lifecycle"]]
     if "reported_financing_facts" in engine:
         result["capital_engine"]["reported_financing_facts"] = deepcopy(engine["reported_financing_facts"])
+    if "reported_period_capital_flows" in engine:
+        result["capital_engine"]["reported_period_capital_flows"] = deepcopy(engine["reported_period_capital_flows"])
+        result["capital_engine"]["period_capital_flow_limitation"] = engine["period_capital_flow_limitation"]
     windows = context["dimensions"]["liquidity_buffer"].get("fixed_obligation_windows")
     if windows:
         result["dimensions"]["liquidity_buffer"]["fixed_obligation_windows"] = {k: deepcopy(windows[k]) for k in (
