@@ -115,6 +115,49 @@ def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
     if not isinstance(observations, list) or not _time(as_of_ms):
         return []
     groups = {}
+    def share_check(row):
+        # Compare like-for-like effective common share stock and reported ATM
+        # flow from the same filing and exact dates. A discrepancy is a question,
+        # not proof of an error or a claim that all share changes are ATM sales.
+        if row.get("security_id") != "ASST":
+            return None
+        basis = row.get("share_stock_flow_check")
+        if not isinstance(basis, dict):
+            points = {}
+            for snap in observations:
+                if (not isinstance(snap, dict)
+                        or snap.get("claim") != "REPORTED_CAPITAL_STRUCTURE_SNAPSHOT"
+                        or snap.get("issuer_id") != issuer_id
+                        or snap.get("source_ref") != row["source_ref"]
+                        or snap.get("verification_state") != "VALIDATED"
+                        or snap.get("snapshot_kind") != "COMPARISON_TABLE"
+                        or snap.get("basic_share_basis") != "REPORTED_EFFECTIVE_COMMON_SHARES_NOT_WEIGHTED_AVERAGE"
+                        or snap.get("share_settlement_scope") != "INCLUDES_SOLD_NOT_YET_ISSUED_SHARES"
+                        or snap.get("active_for_calculation") is not False
+                        or "basic_shares" in snap.get("field_conflicts", [])
+                        or (snap.get("source_evidence") or {}).get("raw_sha256") != row["raw_sha256"]
+                        or any(snap.get(k) != row[k] for k in
+                               ("disclosure_time", "first_seen_time", "retrieval_time"))):
+                    continue
+                day = snap.get("reported_date")
+                fields = snap.get("reported_fields")
+                if day in (row["period_start_date"], row["period_end_date"]) and isinstance(fields, dict):
+                    v = fields.get("basic_shares")
+                    if _number(v) and v > 0 and float(v).is_integer():
+                        points.setdefault(day, set()).add(v)
+            a, b = (points.get(row[k], set()) for k in ("period_start_date", "period_end_date"))
+            if len(a) != 1 or len(b) != 1 or row["period_start_date"] == row["period_end_date"]:
+                return None
+            basis = {"previous_basic_shares": next(iter(a)), "current_basic_shares": next(iter(b))}
+        a, b, n = (basis.get("previous_basic_shares"), basis.get("current_basic_shares"),
+                   row.get("reported_shares_sold"))
+        if not all(_number(v) and float(v).is_integer() for v in (a,b,n)) or min(a,b) <= 0 or n < 0:
+            return None
+        return {"previous_basic_shares": a, "current_basic_shares": b,
+                "net_basic_share_change": b-a, "unexplained_net_share_change": b-a-n,
+                "state": "ARITHMETIC_MATCH_NOT_CAUSAL_PROOF" if b-a == n else
+                         "UNEXPLAINED_STOCK_FLOW_DIFFERENCE",
+                "limitation": "OTHER_SHARE_CHANGES_NOT_RECONCILED_RESEARCH_ONLY"}
     for row in observations:
         if not isinstance(row, dict) or row.get("claim") != "PERIOD_CAPITAL_FLOW":
             continue
@@ -152,11 +195,21 @@ def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
             "net_proceeds_scope", "cost_precision", "cost_scope", "new_common_shares_sold",
             "shares_repurchased", "btc_change", "reported_average_price_usd",
             "reported_btc_holdings", "security_id", "reported_shares_sold", "gross_proceeds_scope",
-            "corrects_reported_shares_sold") if k in row}
+            "corrects_reported_shares_sold", "reported_filing_form", "corrects_original_filing_date") if k in row}
         if any(k in item and (not _number(item[k]) or item[k] < 0) for k in (
                 "new_common_shares_sold", "shares_repurchased", "btc_change",
                 "reported_average_price_usd", "reported_btc_holdings", "reported_shares_sold")):
             continue
+        check = share_check(row)
+        if check is not None:
+            item["share_stock_flow_check"] = check
+        if isinstance(row.get("revision_predecessor"), dict):
+            # Revalidate the retained predecessor on compact re-projection.
+            predecessor = row["revision_predecessor"]
+            if "revision_predecessor" not in predecessor and predecessor.get("reported_filing_form") == "8-K":
+                verified = reported_period_capital_flows([predecessor], issuer_id=issuer_id, as_of_ms=as_of_ms)
+                if len(verified) == 1:
+                    item["revision_predecessor"] = verified[0]
         bucket = groups.setdefault(row["observation_id"], [])
         if item not in bucket:
             bucket.append(item)
@@ -173,19 +226,38 @@ def reported_period_capital_flows(observations, *, issuer_id, as_of_ms):
             result.append(row)
     for rows in atm.values():
         values = {(r["amount_usd"], r.get("reported_shares_sold")) for r in rows}
-        if len(values) == 1:
+        corrections = [r for r in rows if r.get("reported_filing_form") == "8-K/A"
+                       or "corrects_reported_shares_sold" in r]
+        if not corrections and len(values) == 1:
             result.append(min(rows, key=lambda r: (r["disclosure_time"], r["observation_id"])))
             continue
-        # A later filing is not by itself proof of a correction. Require the
-        # explicit old share count, same proceeds and an unambiguous predecessor.
-        corrections = [r for r in rows if "corrects_reported_shares_sold" in r]
+        # Require one explicit amendment and one unambiguous original, even
+        # when the corrected observation is passed through a second projection.
         if len(corrections) == 1:
+            from zoneinfo import ZoneInfo
             new = corrections[0]
             old = [r for r in rows if r is not new]
-            if (old and all(r["disclosure_time"] < new["disclosure_time"]
-                        and r["amount_usd"] == new["amount_usd"]
-                        and r.get("reported_shares_sold") == new["corrects_reported_shares_sold"]
-                        for r in old)):
+            if not old and isinstance(new.get("revision_predecessor"), dict):
+                old = [new["revision_predecessor"]]
+            if len(old) != 1:
+                continue
+            prior = old[0]
+            if (new.get("reported_filing_form") == "8-K/A"
+                    and prior.get("reported_filing_form") == "8-K"
+                    and prior["source_ref"] != new["source_ref"]
+                    and prior["raw_sha256"] != new["raw_sha256"]
+                    and all(prior.get(k) == new.get(k) for k in
+                            ("security_id", "period_start_date", "period_end_date", "destination", "amount_usd"))
+                    and prior["disclosure_time"] < new["disclosure_time"]
+                    and datetime.fromtimestamp(prior["disclosure_time"]/1000, ZoneInfo("America/New_York")).date().isoformat()
+                        == new.get("corrects_original_filing_date")
+                    and prior.get("reported_shares_sold") == new.get("corrects_reported_shares_sold")
+                    and _number(new.get("corrects_reported_shares_sold"))):
+                new["revision_predecessor"] = prior
+                if prior.get("share_stock_flow_check"):
+                    # Re-evaluate the same reported stock pair against the corrected flow.
+                    new["share_stock_flow_check"] = share_check(dict(new,
+                        share_stock_flow_check=prior["share_stock_flow_check"]))
                 result.append(new)
     return sorted(result, key=lambda r: r["observation_id"])
 
